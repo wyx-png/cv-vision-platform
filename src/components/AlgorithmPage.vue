@@ -53,12 +53,14 @@ function tagCls(tag: string) {
       <button
         v-for="tab in tabs"
         :key="tab.id"
+        type="button"
         class="relative -mb-px cursor-pointer px-4 py-2.5 text-sm font-medium transition-colors"
         :class="
           activeTab === tab.id
             ? 'border-b-2 border-brand-600 text-brand-700'
             : 'text-stone-500 hover:text-stone-800'
         "
+        :aria-selected="activeTab === tab.id"
         @click="activeTab = tab.id"
       >
         {{ tab.label }}
