@@ -1384,7 +1384,24 @@ export function matchKeypoints(
     }
   }
   matches.sort((m1, m2) => m1.dist - m2.dist)
-  // 拼接可视化
+  const visual = drawMatchLines(left, right, matches, leftPts, rightPts, () => 'default')
+  return { matches, leftPts, rightPts, visual }
+}
+
+// ==================== 图像拼接 ====================
+
+export type MatchClass = 'default' | 'inlier' | 'outlier'
+
+/** 通用匹配连线可视化：左右图并排，按 classify 结果分色画线（sampled 为高亮黄色加粗线） */
+export function drawMatchLines(
+  left: ImageData,
+  right: ImageData,
+  matches: { a: number; b: number }[],
+  leftPts: { x: number; y: number }[],
+  rightPts: { x: number; y: number }[],
+  classify: (i: number) => MatchClass,
+  sampled?: number[],
+): ImageData {
   const gap = 24
   const vw = left.width + gap + right.width
   const vh = Math.max(left.height, right.height)
@@ -1411,12 +1428,25 @@ export function matchKeypoints(
       vd[di + 3] = 255
     }
   }
-  for (const m of matches) {
+  const colors: Record<MatchClass, [number, number, number]> = {
+    default: [16, 185, 129],
+    inlier: [16, 185, 129],
+    outlier: [239, 68, 68],
+  }
+  const sampledSet = new Set(sampled ?? [])
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i]
     const pa = leftPts[m.a]
     const pb = rightPts[m.b]
-    drawLine(visual, pa.x, pa.y, rx0 + pb.x, pb.y, [16, 185, 129])
+    if (sampledSet.has(i)) {
+      // 采样线：黄色加粗（三线并排模拟 3px）
+      drawLine(visual, pa.x, pa.y, rx0 + pb.x, pb.y, [245, 158, 11])
+      drawLine(visual, pa.x + 1, pa.y, rx0 + pb.x + 1, pb.y, [245, 158, 11])
+      drawLine(visual, pa.x, pa.y + 1, rx0 + pb.x, pb.y + 1, [245, 158, 11])
+    } else {
+      drawLine(visual, pa.x, pa.y, rx0 + pb.x, pb.y, colors[classify(i)])
+    }
   }
-  // 端点红色标记
   const mark = (x: number, y: number) => {
     for (let dy = -2; dy <= 2; dy++) {
       for (let dx = -2; dx <= 2; dx++) {
@@ -1437,5 +1467,514 @@ export function matchKeypoints(
     mark(pa.x, pa.y)
     mark(rx0 + pb.x, pb.y)
   }
-  return { matches, leftPts, rightPts, visual }
+  return visual
+}
+
+/** 齐次坐标变换：p' = H·p */
+export function applyHomography(H: number[], x: number, y: number): [number, number] {
+  const w = H[6] * x + H[7] * y + H[8]
+  return [(H[0] * x + H[1] * y + H[2]) / w, (H[3] * x + H[4] * y + H[5]) / w]
+}
+
+/** 3×3 矩阵乘法（行优先） */
+function multiply3(A: number[], B: number[]): number[] {
+  const C = new Array<number>(9).fill(0)
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 3; c++) {
+      for (let k = 0; k < 3; k++) C[r * 3 + c] += A[r * 3 + k] * B[k * 3 + c]
+    }
+  }
+  return C
+}
+
+/**
+ * Hartley 归一化变换：点集平移使均值归 0，缩放使平均距离为 √2。
+ * DLT 直接解对坐标量级敏感（A 元素 ~x² 量级，条件数差），归一化后数值稳定。
+ */
+function normalizePairTransform(pts: [number, number][]): number[] {
+  const n = pts.length
+  let mx = 0
+  let my = 0
+  for (const [x, y] of pts) {
+    mx += x
+    my += y
+  }
+  mx /= n
+  my /= n
+  let md = 0
+  for (const [x, y] of pts) md += Math.hypot(x - mx, y - my)
+  md /= n
+  const s = Math.SQRT2 / Math.max(1e-9, md)
+  return [s, 0, -s * mx, 0, s, -s * my, 0, 0, 1]
+}
+
+/** 高斯消元（部分主元）解线性方程组 Ax=b，奇异返回 null */
+function solveLinear(A: number[][], b: number[]): number[] | null {
+  const n = A.length
+  const M = A.map((row, i) => [...row, b[i]])
+  for (let col = 0; col < n; col++) {
+    let piv = col
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(M[r][col]) > Math.abs(M[piv][col])) piv = r
+    }
+    if (Math.abs(M[piv][col]) < 1e-12) return null
+    ;[M[col], M[piv]] = [M[piv], M[col]]
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue
+      const f = M[r][col] / M[col][col]
+      for (let c = col; c <= n; c++) M[r][c] -= f * M[col][c]
+    }
+  }
+  return M.map((row, i) => row[n] / row[i])
+}
+
+/**
+ * DLT 最小解：4 对点 → 8 个方程解出 H（h33=1 归一化）。
+ * 每对点贡献两个方程：
+ *   h11·x + h12·y + h13 − x'·x·h31 − x'·y·h32 = x'
+ *   h21·x + h22·y + h23 − y'·x·h31 − y'·y·h32 = y'
+ */
+export function solveHomography4(pairs: [number, number, number, number][]): number[] | null {
+  // Hartley 归一化：两侧点集分别归一化，解出 Ĥ 后反归一化 H = Tb⁻¹·Ĥ·Ta
+  const Ta = normalizePairTransform(pairs.map((p) => [p[0], p[1]] as [number, number]))
+  const Tb = normalizePairTransform(pairs.map((p) => [p[2], p[3]] as [number, number]))
+  const A: number[][] = []
+  const b: number[] = []
+  for (const [ax0, ay0, bx0, by0] of pairs) {
+    const [ax, ay] = applyHomography(Ta, ax0, ay0)
+    const [bx, by] = applyHomography(Tb, bx0, by0)
+    A.push([ax, ay, 1, 0, 0, 0, -bx * ax, -bx * ay])
+    b.push(bx)
+    A.push([0, 0, 0, ax, ay, 1, -by * ax, -by * ay])
+    b.push(by)
+  }
+  const h = solveLinear(A, b)
+  if (!h) return null
+  const Hn = [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1]
+  const invTb = invert3(Tb)
+  if (!invTb) return null
+  return multiply3(invTb, multiply3(Hn, Ta))
+}
+
+/** 对称矩阵 Jacobi 特征分解：返回特征值与特征向量（V 的列为特征向量） */
+function jacobiEigen(M: number[][]): { values: number[]; vectors: number[][] } {
+  const n = M.length
+  const A = M.map((r) => r.slice())
+  const V: number[][] = Array.from({ length: n }, (_, i) => {
+    const row = new Array<number>(n).fill(0)
+    row[i] = 1
+    return row
+  })
+  for (let sweep = 0; sweep < 60; sweep++) {
+    let p = 0
+    let q = 1
+    let max = 0
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const v = Math.abs(A[i][j])
+        if (v > max) {
+          max = v
+          p = i
+          q = j
+        }
+      }
+    }
+    if (max < 1e-14) break
+    const theta = 0.5 * Math.atan2(2 * A[p][q], A[q][q] - A[p][p])
+    const c = Math.cos(theta)
+    const s = Math.sin(theta)
+    for (let k = 0; k < n; k++) {
+      if (k === p || k === q) continue
+      const akp = A[k][p]
+      const akq = A[k][q]
+      A[k][p] = c * akp - s * akq
+      A[p][k] = A[k][p]
+      A[k][q] = s * akp + c * akq
+      A[q][k] = A[k][q]
+    }
+    const app = A[p][p]
+    const aqq = A[q][q]
+    const apq = A[p][q]
+    A[p][p] = c * c * app - 2 * s * c * apq + s * s * aqq
+    A[q][q] = s * s * app + 2 * s * c * apq + c * c * aqq
+    A[p][q] = A[q][p] = 0
+    // V 累积 V = V·J（J 与 A 更新使用同一旋转方向 J=[[c,s],[-s,c]]）
+    for (let k = 0; k < n; k++) {
+      const vkp = V[k][p]
+      const vkq = V[k][q]
+      V[k][p] = c * vkp - s * vkq
+      V[k][q] = s * vkp + c * vkq
+    }
+  }
+  const values = A.map((r, i) => r[i])
+  return { values, vectors: V }
+}
+
+/** DLT 最小二乘：全体内点构造 Ah=0，取 AᵀA 最小特征值对应特征向量（h33=1 归一化），含 Hartley 归一化 */
+export function solveHomographyN(pairs: [number, number, number, number][]): number[] | null {
+  const Ta = normalizePairTransform(pairs.map((p) => [p[0], p[1]] as [number, number]))
+  const Tb = normalizePairTransform(pairs.map((p) => [p[2], p[3]] as [number, number]))
+  const A: number[][] = []
+  for (const [ax0, ay0, bx0, by0] of pairs) {
+    const [ax, ay] = applyHomography(Ta, ax0, ay0)
+    const [bx, by] = applyHomography(Tb, bx0, by0)
+    A.push([ax, ay, 1, 0, 0, 0, -bx * ax, -bx * ay, -bx])
+    A.push([0, 0, 0, ax, ay, 1, -by * ax, -by * ay, -by])
+  }
+  const ATA: number[][] = Array.from({ length: 9 }, () => new Array<number>(9).fill(0))
+  for (let i = 0; i < 9; i++) {
+    for (let j = 0; j < 9; j++) {
+      let s = 0
+      for (let r = 0; r < A.length; r++) s += A[r][i] * A[r][j]
+      ATA[i][j] = s
+    }
+  }
+  const eig = jacobiEigen(ATA)
+  let mi = 0
+  for (let i = 1; i < 9; i++) {
+    if (eig.values[i] < eig.values[mi]) mi = i
+  }
+  const h = eig.vectors.map((row) => row[mi])
+  if (Math.abs(h[8]) < 1e-9) return null
+  const s = 1 / h[8]
+  const Hn = h.map((v) => v * s)
+  const invTb = invert3(Tb)
+  if (!invTb) return null
+  return multiply3(invTb, multiply3(Hn, Ta))
+}
+
+/** RANSAC 迭代状态（供分步动画） */
+export interface RansacState {
+  iter: number
+  maxIter: number
+  /** 内点重投影误差阈值（像素） */
+  threshold: number
+  /** 当前迭代采样的 4 个匹配下标 */
+  sampled: number[]
+  /** 当前 H 下的内点标记 */
+  curInliers: boolean[]
+  curCount: number
+  /** 历史最优 */
+  bestCount: number
+  bestH: number[] | null
+  bestInliers: boolean[]
+  done: boolean
+}
+
+/** 初始化 RANSAC 状态 */
+export function createRansacState(maxIter: number, threshold: number): RansacState {
+  return {
+    iter: 0,
+    maxIter,
+    threshold,
+    sampled: [],
+    curInliers: [],
+    curCount: 0,
+    bestCount: 0,
+    bestH: null,
+    bestInliers: [],
+    done: false,
+  }
+}
+
+/**
+ * 单次 RANSAC 迭代：随机采样 4 对点拟合 H → 统计重投影误差 < threshold 的内点 → 更新历史最优。
+ * 采样在前 80% 好匹配（按距离排序）中随机（PROSAC 思想），提高采到全内点组合的概率。
+ */
+export function ransacStep(
+  state: RansacState,
+  matches: MatchPair[],
+  leftPts: { x: number; y: number }[],
+  rightPts: { x: number; y: number }[],
+) {
+  if (state.done) return
+  const pool = Math.max(4, Math.floor(matches.length * 0.8))
+  // 采样 4 点：在前 80% 好匹配中随机，且要求左图坐标空间分散（间距 ≥ 50px），
+  // 避免 4 点聚集成退化配置导致初始 H 偏差过大
+  const idx: number[] = []
+  for (let t = 0; t < 200 && idx.length < 4; t++) {
+    const i = Math.floor(Math.random() * pool)
+    if (idx.includes(i)) continue
+    const p = leftPts[matches[i].a]
+    let ok = true
+    for (const j of idx) {
+      const q = leftPts[matches[j].a]
+      if (Math.hypot(p.x - q.x, p.y - q.y) < 50) {
+        ok = false
+        break
+      }
+    }
+    if (ok) idx.push(i)
+  }
+  if (idx.length < 4) {
+    // 本轮采样失败（匹配过于集中），不更新结果
+    state.iter++
+    if (state.iter >= state.maxIter) state.done = true
+    return
+  }
+  state.sampled = idx
+  const pairs = state.sampled.map((i) => {
+    const m = matches[i]
+    return [leftPts[m.a].x, leftPts[m.a].y, rightPts[m.b].x, rightPts[m.b].y] as [
+      number,
+      number,
+      number,
+      number,
+    ]
+  })
+  const H = solveHomography4(pairs)
+  if (H) {
+    const inliers = new Array<boolean>(matches.length).fill(false)
+    let count = 0
+    for (let i = 0; i < matches.length; i++) {
+      const m = matches[i]
+      const [px, py] = applyHomography(H, leftPts[m.a].x, leftPts[m.a].y)
+      const err = Math.hypot(px - rightPts[m.b].x, py - rightPts[m.b].y)
+      if (err < state.threshold) {
+        inliers[i] = true
+        count++
+      }
+    }
+    state.curInliers = inliers
+    state.curCount = count
+    if (count > state.bestCount) {
+      state.bestCount = count
+      state.bestH = H
+      state.bestInliers = inliers
+    }
+  } else {
+    state.curInliers = []
+    state.curCount = 0
+  }
+  state.iter++
+  if (state.iter >= state.maxIter) state.done = true
+}
+
+/**
+ * 迭代精修（Iterative DLT）：用当前 H 重新统计内点 → 全体内点最小二乘（Ah=0）→ 重复 3 轮。
+ * 直接一次拟合会因内点集被阈值截断（空间分布偏斜）而保留偏差，迭代可收敛到稳定解。
+ */
+export function ransacRefine(
+  state: RansacState,
+  matches: MatchPair[],
+  leftPts: { x: number; y: number }[],
+  rightPts: { x: number; y: number }[],
+): number[] | null {
+  let H = state.bestH
+  if (!H) return null
+  for (let round = 0; round < 5; round++) {
+    const pairs: [number, number, number, number][] = []
+    for (let i = 0; i < matches.length; i++) {
+      const m = matches[i]
+      const [px, py] = applyHomography(H, leftPts[m.a].x, leftPts[m.a].y)
+      const err = Math.hypot(px - rightPts[m.b].x, py - rightPts[m.b].y)
+      if (err < state.threshold) pairs.push([leftPts[m.a].x, leftPts[m.a].y, rightPts[m.b].x, rightPts[m.b].y])
+    }
+    if (pairs.length >= 4) {
+      const refined = solveHomographyN(pairs)
+      if (refined) H = refined
+    }
+    // 更新最优内点集（供内外点分色显示）
+    const inliers = new Array<boolean>(matches.length).fill(false)
+    let count = 0
+    for (let i = 0; i < matches.length; i++) {
+      const m = matches[i]
+      const [px, py] = applyHomography(H, leftPts[m.a].x, leftPts[m.a].y)
+      const err = Math.hypot(px - rightPts[m.b].x, py - rightPts[m.b].y)
+      if (err < state.threshold) {
+        inliers[i] = true
+        count++
+      }
+    }
+    state.bestInliers = inliers
+    state.bestCount = count
+  }
+  state.bestH = H
+  return H
+}
+
+/** 3×3 矩阵求逆（伴随矩阵法） */
+function invert3(m: number[]): number[] | null {
+  const [a, b, c, d, e, f, g, h, i] = m
+  const det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+  if (Math.abs(det) < 1e-12) return null
+  const inv = 1 / det
+  return [
+    (e * i - f * h) * inv,
+    (c * h - b * i) * inv,
+    (b * f - c * e) * inv,
+    (f * g - d * i) * inv,
+    (a * i - c * g) * inv,
+    (c * d - a * f) * inv,
+    (d * h - e * g) * inv,
+    (b * g - a * h) * inv,
+    (a * e - b * d) * inv,
+  ]
+}
+
+/** warp 结果：变换后的右图 + 有效性掩码 + 左图原点在画布中的偏移 */
+export interface WarpedImage {
+  warped: ImageData
+  mask: Uint8Array
+  offsetX: number
+  offsetY: number
+}
+
+/**
+ * 把右图按 H 变换到左图坐标系（H 将右图坐标映射到左图坐标）：
+ * ① 右图四角经 H 求包围盒（与左图合并）→ 画布尺寸与偏移
+ * ② 反向映射：画布每像素 → H⁻¹ → 右图坐标 → 双线性插值采样
+ */
+export function warpRightToCanvas(left: ImageData, right: ImageData, H: number[]): WarpedImage {
+  const invH = invert3(H)
+  // H 把左图坐标映射到右图坐标，因此右图四角需用 H⁻¹ 变换到左图坐标系求包围盒
+  const corners = [
+    [0, 0],
+    [right.width, 0],
+    [right.width, right.height],
+    [0, right.height],
+  ].map(([x, y]) => applyHomography(invH ?? [1, 0, 0, 0, 1, 0, 0, 0, 1], x, y))
+  let minX = 0
+  let minY = 0
+  let maxX = left.width
+  let maxY = left.height
+  for (const [x, y] of corners) {
+    minX = Math.min(minX, x)
+    minY = Math.min(minY, y)
+    maxX = Math.max(maxX, x)
+    maxY = Math.max(maxY, y)
+  }
+  const offsetX = Math.floor(-minX)
+  const offsetY = Math.floor(-minY)
+  const outW = Math.ceil(maxX - minX)
+  const outH = Math.ceil(maxY - minY)
+  const out = new ImageData(outW, outH)
+  const mask = new Uint8Array(outW * outH)
+  if (invH) {
+    const rd = right.data
+    for (let y = 0; y < outH; y++) {
+      for (let x = 0; x < outW; x++) {
+        const [rx, ry] = applyHomography(invH, x - offsetX, y - offsetY)
+        if (rx < 0 || rx >= right.width - 1 || ry < 0 || ry >= right.height - 1) continue
+        const x0 = Math.floor(rx)
+        const y0 = Math.floor(ry)
+        const fx = rx - x0
+        const fy = ry - y0
+        const i00 = (y0 * right.width + x0) * 4
+        const i10 = i00 + 4
+        const i01 = i00 + right.width * 4
+        const i11 = i01 + 4
+        const p = (y * outW + x) * 4
+        for (let c = 0; c < 3; c++) {
+          const v =
+            rd[i00 + c] * (1 - fx) * (1 - fy) +
+            rd[i10 + c] * fx * (1 - fy) +
+            rd[i01 + c] * (1 - fx) * fy +
+            rd[i11 + c] * fx * fy
+          out.data[p + c] = v
+        }
+        out.data[p + 3] = 255
+        mask[y * outW + x] = 1
+      }
+    }
+  }
+  return { warped: out, mask, offsetX, offsetY }
+}
+
+/**
+ * 全景融合：画布上同时有左图与 warp 右图的区域为重叠区。
+ * avg：重叠区取平均；weighted：沿重叠主轴线性渐变加权（近左图侧左图权重高），消除接缝。
+ */
+export function blendPanorama(left: ImageData, warped: WarpedImage, mode: 'avg' | 'weighted'): ImageData {
+  const w = warped.warped.width
+  const h = warped.warped.height
+  const ox = warped.offsetX
+  const oy = warped.offsetY
+  const out = new ImageData(w, h)
+  const od = out.data
+  const ld = left.data
+  const wd = warped.warped.data
+  const mask = warped.mask
+  // 重叠区域范围（决定渐变主轴方向）
+  let x0 = w
+  let x1 = -1
+  let y0 = h
+  let y1 = -1
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const inL = x - ox >= 0 && x - ox < left.width && y - oy >= 0 && y - oy < left.height
+      if (inL && mask[y * w + x]) {
+        if (x < x0) x0 = x
+        if (x > x1) x1 = x
+        if (y < y0) y0 = y
+        if (y > y1) y1 = y
+      }
+    }
+  }
+  const horizontal = x1 - x0 >= y1 - y0
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const inL = x - ox >= 0 && x - ox < left.width && y - oy >= 0 && y - oy < left.height
+      const inR = mask[y * w + x] === 1
+      const p = (y * w + x) * 4
+      if (inL && inR) {
+        let wL: number
+        if (mode === 'avg') {
+          wL = 0.5
+        } else {
+          const t = horizontal ? (x - x0) / Math.max(1, x1 - x0) : (y - y0) / Math.max(1, y1 - y0)
+          wL = 1 - t
+        }
+        const li = ((y - oy) * left.width + (x - ox)) * 4
+        for (let c = 0; c < 3; c++) {
+          od[p + c] = wL * ld[li + c] + (1 - wL) * wd[p + c]
+        }
+        od[p + 3] = 255
+      } else if (inL) {
+        const li = ((y - oy) * left.width + (x - ox)) * 4
+        od[p] = ld[li]
+        od[p + 1] = ld[li + 1]
+        od[p + 2] = ld[li + 2]
+        od[p + 3] = 255
+      } else if (inR) {
+        od[p] = wd[p]
+        od[p + 1] = wd[p + 1]
+        od[p + 2] = wd[p + 2]
+        od[p + 3] = 255
+      }
+    }
+  }
+  return out
+}
+
+/** 拼接完整结果 */
+export interface StitchResult {
+  H: number[]
+  inliers: boolean[]
+  inlierCount: number
+  warped: WarpedImage
+  stitchedAvg: ImageData
+  stitchedWeighted: ImageData
+}
+
+/** RANSAC 完成后：内点精修 H → warp 右图 → 两种模式融合 */
+export function buildPanorama(
+  left: ImageData,
+  right: ImageData,
+  matches: MatchPair[],
+  leftPts: { x: number; y: number }[],
+  rightPts: { x: number; y: number }[],
+  state: RansacState,
+): StitchResult | null {
+  const H = ransacRefine(state, matches, leftPts, rightPts)
+  if (!H) return null
+  const warped = warpRightToCanvas(left, right, H)
+  return {
+    H,
+    inliers: state.bestInliers,
+    inlierCount: state.bestCount,
+    warped,
+    stitchedAvg: blendPanorama(left, warped, 'avg'),
+    stitchedWeighted: blendPanorama(left, warped, 'weighted'),
+  }
 }

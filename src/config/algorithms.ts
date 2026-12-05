@@ -233,7 +233,7 @@ export const sections: SectionMeta[] = [
           { name: '本地上传两图', note: '需存在重叠区域' },
         ],
         highlights: ['匹配连线（内点/外点分色）', 'RANSAC 剔除过程动画', '全景图结果'],
-        status: 'todo',
+        status: 'ready',
         component: () => img('ImageStitching'),
         tasks: [],
         methods: ['stitching'],
