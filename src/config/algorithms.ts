@@ -115,7 +115,7 @@ export const sections: SectionMeta[] = [
           { name: '本地上传', note: '任意 JPG/PNG' },
         ],
         highlights: ['噪声类型切换', '核大小与 σ 滑块', '四滤波同屏对比'],
-        status: 'todo',
+        status: 'ready',
         component: () => img('ImageFiltering'),
         tasks: ['biometrics'],
         methods: ['filtering'],
