@@ -135,11 +135,11 @@ export const sections: SectionMeta[] = [
           '锐化：原图 + k × 拉普拉斯 / 反锐化掩模',
         ],
         datasets: [
-          { name: '低对比度样例图（雾天/逆光/医学图）', note: '均衡化效果明显' },
+          { name: '预置低对比度/暗光/雾霾样例图', note: '由实拍照片合成退化，增强效果明显' },
           { name: '本地上传', note: '任意 JPG/PNG' },
         ],
         highlights: ['处理前后直方图联动', 'γ 滑块实时预览', '锐化强度调节'],
-        status: 'todo',
+        status: 'ready',
         component: () => img('ImageEnhancement'),
         tasks: ['biometrics'],
         methods: ['enhancement'],

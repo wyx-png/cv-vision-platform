@@ -394,3 +394,236 @@ export function bilateralFilter(
   }
   return out
 }
+
+// ==================== 图像增强（图像增强模块） ====================
+
+/** HSV → RGB（h: 0-360, s: 0-1, v: 0-1） */
+export function hsvToRgbSingle(h: number, s: number, v: number): [number, number, number] {
+  const c = v * s
+  const hp = ((h % 360) / 60 + 360) % 6
+  const x = c * (1 - Math.abs((hp % 2) - 1))
+  let r = 0
+  let g = 0
+  let b = 0
+  if (hp < 1) {
+    r = c
+    g = x
+  } else if (hp < 2) {
+    r = x
+    g = c
+  } else if (hp < 3) {
+    g = c
+    b = x
+  } else if (hp < 4) {
+    g = x
+    b = c
+  } else if (hp < 5) {
+    r = x
+    b = c
+  } else {
+    r = c
+    b = x
+  }
+  const m = v - c
+  return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)]
+}
+
+/** 直方图均衡化（单通道灰度图）：按累积分布函数 CDF 映射到 0-255 */
+export function equalizeSingleChannel(src: ImageData): ImageData {
+  const bins = computeHistogram(src, 'gray')
+  const total = src.width * src.height
+  const cdf = new Float32Array(256)
+  let acc = 0
+  for (let i = 0; i < 256; i++) {
+    acc += bins[i]
+    cdf[i] = acc
+  }
+  let cdfMin = 0
+  for (let i = 0; i < 256; i++) {
+    if (cdf[i] > 0) {
+      cdfMin = cdf[i]
+      break
+    }
+  }
+  const denom = Math.max(1, total - cdfMin)
+  const map = new Uint8Array(256)
+  for (let i = 0; i < 256; i++) {
+    map[i] = Math.round(((cdf[i] - cdfMin) / denom) * 255)
+  }
+  const out = new ImageData(src.width, src.height)
+  const d = src.data
+  const o = out.data
+  for (let i = 0; i < d.length; i += 4) {
+    const v = map[d[i]]
+    o[i] = o[i + 1] = o[i + 2] = v
+    o[i + 3] = 255
+  }
+  return out
+}
+
+/** 直方图均衡化：灰度输出 */
+export function equalizeHistogram(src: ImageData): ImageData {
+  return equalizeSingleChannel(toGrayscale(src))
+}
+
+/** 直方图均衡化（彩色）：HSV 空间均衡 V 平面后转回 RGB */
+export function equalizeHistogramColor(src: ImageData): ImageData {
+  const hsv = rgbToHsv(src)
+  const vEq = equalizeSingleChannel(hsv.v)
+  const out = new ImageData(src.width, src.height)
+  const d = src.data
+  const o = out.data
+  for (let i = 0; i < d.length; i += 4) {
+    const hh = (hsv.h.data[i] / 255) * 360
+    const ss = hsv.s.data[i] / 255
+    const vv = vEq.data[i] / 255
+    const [r, g, b] = hsvToRgbSingle(hh, ss, vv)
+    o[i] = r
+    o[i + 1] = g
+    o[i + 2] = b
+    o[i + 3] = 255
+  }
+  return out
+}
+
+/** CLAHE：分块直方图均衡 + 对比度限制 + 双线性插值（灰度输出） */
+export function clahe(src: ImageData, tileSize: number, clipLimit: number): ImageData {
+  const gray = toGrayscale(src)
+  const w = gray.width
+  const h = gray.height
+  const tilesX = Math.max(1, Math.ceil(w / tileSize))
+  const tilesY = Math.max(1, Math.ceil(h / tileSize))
+  // 每块计算"裁剪 + 重分配 + CDF"映射
+  const maps: Uint8Array[] = []
+  for (let ty = 0; ty < tilesY; ty++) {
+    for (let tx = 0; tx < tilesX; tx++) {
+      const x0 = Math.floor((tx * w) / tilesX)
+      const x1 = Math.floor(((tx + 1) * w) / tilesX)
+      const y0 = Math.floor((ty * h) / tilesY)
+      const y1 = Math.floor(((ty + 1) * h) / tilesY)
+      const bins = new Float32Array(256)
+      const n = (x1 - x0) * (y1 - y0)
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) bins[gray.data[(y * w + x) * 4]]++
+      }
+      // 对比度限制：超过上限的计数裁剪后均匀重分配
+      const clip = Math.max(1, (clipLimit * n) / 256)
+      let excess = 0
+      for (let i = 0; i < 256; i++) {
+        if (bins[i] > clip) {
+          excess += bins[i] - clip
+          bins[i] = clip
+        }
+      }
+      const add = excess / 256
+      const cdf = new Float32Array(256)
+      let acc = 0
+      for (let i = 0; i < 256; i++) {
+        acc += bins[i] + add
+        cdf[i] = acc
+      }
+      let cdfMin = 0
+      for (let i = 0; i < 256; i++) {
+        if (cdf[i] > 0) {
+          cdfMin = cdf[i]
+          break
+        }
+      }
+      const denom = Math.max(1, n - cdfMin)
+      const map = new Uint8Array(256)
+      for (let i = 0; i < 256; i++) {
+        map[i] = Math.round(((cdf[i] - cdfMin) / denom) * 255)
+      }
+      maps.push(map)
+    }
+  }
+  // 双线性插值：像素使用周围 4 块的映射加权，避免块边界伪影
+  const out = new ImageData(w, h)
+  const d = gray.data
+  const o = out.data
+  const tileW = w / tilesX
+  const tileH = h / tilesY
+  const mapAt = (tx: number, ty: number): Uint8Array =>
+    maps[Math.min(tilesY - 1, Math.max(0, ty)) * tilesX + Math.min(tilesX - 1, Math.max(0, tx))]
+  for (let y = 0; y < h; y++) {
+    const fy = (y + 0.5) / tileH - 0.5
+    const ty = Math.max(0, Math.floor(fy))
+    const wy = fy - ty
+    for (let x = 0; x < w; x++) {
+      const fx = (x + 0.5) / tileW - 0.5
+      const tx = Math.max(0, Math.floor(fx))
+      const wx = fx - tx
+      const v = d[(y * w + x) * 4]
+      const v00 = mapAt(tx, ty)[v]
+      const v10 = mapAt(tx + 1, ty)[v]
+      const v01 = mapAt(tx, ty + 1)[v]
+      const v11 = mapAt(tx + 1, ty + 1)[v]
+      const val = (v00 * (1 - wx) + v10 * wx) * (1 - wy) + (v01 * (1 - wx) + v11 * wx) * wy
+      const i = (y * w + x) * 4
+      const vv = Math.round(val)
+      o[i] = o[i + 1] = o[i + 2] = vv
+      o[i + 3] = 255
+    }
+  }
+  return out
+}
+
+/** 伽马校正：out = 255 × (in/255)^γ（γ<1 提亮暗部，γ>1 压暗高光） */
+export function gammaCorrect(src: ImageData, gamma: number): ImageData {
+  const out = cloneImageData(src)
+  const d = out.data
+  const lut = new Uint8Array(256)
+  for (let i = 0; i < 256; i++) {
+    lut[i] = Math.round(255 * Math.pow(i / 255, gamma))
+  }
+  for (let i = 0; i < d.length; i += 4) {
+    d[i] = lut[d[i]]
+    d[i + 1] = lut[d[i + 1]]
+    d[i + 2] = lut[d[i + 2]]
+  }
+  return out
+}
+
+/** 拉普拉斯锐化：out = in + k × ∇²(in)，∇² = 4×中心 − 上下左右 */
+export function laplacianSharpen(src: ImageData, k: number): ImageData {
+  const out = cloneImageData(src)
+  const w = src.width
+  const h = src.height
+  const sd = src.data
+  const od = out.data
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4
+      const xl = clampIndex(x - 1, w)
+      const xr = clampIndex(x + 1, w)
+      const yu = clampIndex(y - 1, h)
+      const yd = clampIndex(y + 1, h)
+      for (let c = 0; c < 3; c++) {
+        const center = sd[i + c]
+        const lap =
+          4 * center -
+          sd[(y * w + xl) * 4 + c] -
+          sd[(y * w + xr) * 4 + c] -
+          sd[(yu * w + x) * 4 + c] -
+          sd[(yd * w + x) * 4 + c]
+        od[i + c] = clamp255(center + k * lap)
+      }
+    }
+  }
+  return out
+}
+
+/** 反锐化掩模：out = in + k × (in − 高斯模糊(in))，突出高频细节 */
+export function unsharpMask(src: ImageData, k: number, kSize: number, sigma: number): ImageData {
+  const blur = gaussianFilter(src, kSize, sigma)
+  const out = cloneImageData(src)
+  const sd = src.data
+  const bd = blur.data
+  const od = out.data
+  for (let i = 0; i < sd.length; i += 4) {
+    od[i] = clamp255(sd[i] + k * (sd[i] - bd[i]))
+    od[i + 1] = clamp255(sd[i + 1] + k * (sd[i + 1] - bd[i + 1]))
+    od[i + 2] = clamp255(sd[i + 2] + k * (sd[i + 2] - bd[i + 2]))
+  }
+  return out
+}
