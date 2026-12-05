@@ -968,3 +968,474 @@ export function canny(src: ImageData, sigma: number, low: number, high: number):
   const result = hysteresisConnect(w, h, nmsV, low, high)
   return { smooth, mag: grad.mag, angle: grad.angle, nms, result }
 }
+
+// ==================== 特征提取 ====================
+
+/**
+ * LBP（局部二值模式）：3×3 邻域与中心像素比较，≥ 中心记 1 否则 0，
+ * 从左上角顺时针排列成 8 位二进制码（0-255），编码值直接作为灰度显示。
+ */
+export function lbpImage(src: ImageData): ImageData {
+  const gray = toGrayscale(src)
+  const w = gray.width
+  const h = gray.height
+  const d = gray.data
+  const out = new ImageData(w, h)
+  // 8 邻域偏移：左上起顺时针
+  const offs = [
+    [-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0],
+  ]
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const c = d[(y * w + x) * 4]
+      let code = 0
+      for (let b = 0; b < 8; b++) {
+        const xx = x + offs[b][0]
+        const yy = y + offs[b][1]
+        if (d[(yy * w + xx) * 4] >= c) code |= 1 << b
+      }
+      const i = (y * w + x) * 4
+      out.data[i] = out.data[i + 1] = out.data[i + 2] = code
+      out.data[i + 3] = 255
+    }
+  }
+  return out
+}
+
+/** 均匀模式查找表：循环二进制串中 0→1 跳变次数 ≤ 2 的模式（58 种）按出现顺序编号 0-57，其余归入 58 */
+export function makeLbpUniformLut(): Uint8Array {
+  const lut = new Uint8Array(256)
+  let next = 0
+  for (let code = 0; code < 256; code++) {
+    let transitions = 0
+    for (let b = 0; b < 8; b++) {
+      const cur = (code >> b) & 1
+      const nxt = (code >> ((b + 1) % 8)) & 1
+      if (cur !== nxt) transitions++
+    }
+    lut[code] = transitions <= 2 ? next++ : 58
+  }
+  return lut
+}
+
+/** LBP 直方图：raw 模式 256 bins；uniform 模式合并为 59 bins（58 种均匀模式 + 1 个非均匀桶） */
+export function lbpHistogram(lbp: ImageData, uniform: boolean): number[] {
+  const bins = new Array<number>(uniform ? 59 : 256).fill(0)
+  const lut = uniform ? makeLbpUniformLut() : null
+  const d = lbp.data
+  for (let i = 0; i < d.length; i += 4) {
+    const code = d[i]
+    bins[lut ? lut[code] : code]++
+  }
+  return bins
+}
+
+/** 单个像素的 LBP 编码明细（窗口值、0/1 编码、二进制串、码值、是否均匀模式） */
+export interface LbpDetail {
+  win: number[]
+  bits: number[]
+  binStr: string
+  value: number
+  uniform: boolean
+}
+
+/** 计算指定像素的 LBP 编码明细 */
+export function lbpAt(src: ImageData, x: number, y: number): LbpDetail {
+  const gray = toGrayscale(src)
+  const w = gray.width
+  const h = gray.height
+  const d = gray.data
+  const offs = [
+    [-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0],
+  ]
+  const c = d[(y * w + x) * 4]
+  const bits: number[] = []
+  let value = 0
+  for (let b = 0; b < 8; b++) {
+    const xx = clampIndex(x + offs[b][0], w)
+    const yy = clampIndex(y + offs[b][1], h)
+    const v = d[(yy * w + xx) * 4]
+    bits.push(v >= c ? 1 : 0)
+    if (v >= c) value |= 1 << b
+  }
+  let transitions = 0
+  for (let b = 0; b < 8; b++) {
+    if (bits[b] !== bits[(b + 1) % 8]) transitions++
+  }
+  // 窗口值（3×3 行优先，中心为第 4 个）
+  const win: number[] = []
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      win.push(d[(clampIndex(y + dy, h) * w + clampIndex(x + dx, w)) * 4])
+    }
+  }
+  return { win, bits, binStr: bits.join(''), value, uniform: transitions <= 2 }
+}
+
+/**
+ * HOG 方向线可视化：背景为灰度图，每个 cell 中心画出 bins 个方向（0-180° 无符号梯度）
+ * 的线段，线长与方向直方图幅值成正比（经典 HOG 可视化风格）。
+ */
+export function hogVisualize(src: ImageData, cellSize: number, bins: number): ImageData {
+  const gray = toGrayscale(src)
+  const w = gray.width
+  const h = gray.height
+  const grad = gradientSobel(gray)
+  const cols = Math.max(1, Math.floor(w / cellSize))
+  const rows = Math.max(1, Math.floor(h / cellSize))
+  const hist = new Float32Array(cols * rows * bins)
+  const magD = grad.mag.data
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = y * w + x
+      let deg = (grad.angle[p] * 180) / Math.PI
+      if (deg < 0) deg += 180
+      const bin = Math.min(bins - 1, Math.floor(deg / (180 / bins)))
+      const cx = Math.min(cols - 1, Math.floor(x / cellSize))
+      const cy = Math.min(rows - 1, Math.floor(y / cellSize))
+      hist[(cy * cols + cx) * bins + bin] += magD[p * 4]
+    }
+  }
+  let maxV = 0
+  for (let i = 0; i < hist.length; i++) {
+    if (hist[i] > maxV) maxV = hist[i]
+  }
+  // 在灰度背景上画方向线
+  const canvas = document.createElement('canvas')
+  canvas.width = w
+  canvas.height = h
+  const ctx = canvas.getContext('2d')!
+  ctx.putImageData(gray, 0, 0)
+  ctx.lineWidth = 1
+  for (let cy = 0; cy < rows; cy++) {
+    for (let cx = 0; cx < cols; cx++) {
+      const cx0 = cx * cellSize + cellSize / 2
+      const cy0 = cy * cellSize + cellSize / 2
+      for (let b = 0; b < bins; b++) {
+        const v = hist[(cy * cols + cx) * bins + b] / maxV
+        if (v < 0.02) continue
+        const theta = (b * 180) / bins
+        const rad = (theta * Math.PI) / 180
+        const len = v * cellSize * 0.48
+        const dx = (Math.cos(rad) * len) / 2
+        const dy = (Math.sin(rad) * len) / 2
+        ctx.strokeStyle = 'rgba(255, 70, 70, 0.9)'
+        ctx.beginPath()
+        ctx.moveTo(cx0 - dx, cy0 - dy)
+        ctx.lineTo(cx0 + dx, cy0 + dy)
+        ctx.stroke()
+      }
+    }
+  }
+  return ctx.getImageData(0, 0, w, h)
+}
+
+/** Harris 角点检测结果 */
+export interface HarrisResult {
+  /** 角点列表（按响应强度降序） */
+  corners: { x: number; y: number; r: number }[]
+  /** R 响应图（正值归一化到 0-255 显示，负值显示为 0） */
+  response: ImageData
+}
+
+/**
+ * Harris 角点检测：
+ * ① Sobel 求 Ix、Iy → ② 窗口内高斯加权累积二阶矩矩阵 M = [ΣIx² ΣIxIy; ΣIxIy ΣIy²]
+ * → ③ 角点响应 R = detM − k·(traceM)² → ④ 阈值 + 局部极大值抑制
+ * threshold 作用于归一化到 0-255 的 R 值。
+ */
+export function harrisCorners(src: ImageData, k: number, threshold: number, winSize: number): HarrisResult {
+  const gray = toGrayscale(src)
+  const w = gray.width
+  const h = gray.height
+  const grad = gradientSobel(gray)
+  const half = Math.floor(winSize / 2)
+  const R = new Float32Array(w * h)
+  let maxR = 0
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let sxx = 0
+      let syy = 0
+      let sxy = 0
+      for (let dy = -half; dy <= half; dy++) {
+        const yy = clampIndex(y + dy, h)
+        for (let dx = -half; dx <= half; dx++) {
+          const xx = clampIndex(x + dx, w)
+          const p = yy * w + xx
+          const ix = grad.gx[p]
+          const iy = grad.gy[p]
+          sxx += ix * ix
+          syy += iy * iy
+          sxy += ix * iy
+        }
+      }
+      const det = sxx * syy - sxy * sxy
+      const trace = sxx + syy
+      const r = det - k * trace * trace
+      R[y * w + x] = r
+      if (r > maxR) maxR = r
+    }
+  }
+  const scale = maxR > 0 ? 255 / maxR : 1
+  const response = new ImageData(w, h)
+  const corners: { x: number; y: number; r: number }[] = []
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const p = y * w + x
+      const v = R[p]
+      const vn = v > 0 ? v * scale : 0
+      response.data[p * 4] = response.data[p * 4 + 1] = response.data[p * 4 + 2] = vn
+      response.data[p * 4 + 3] = 255
+      if (vn < threshold) continue
+      // 3×3 局部极大值检查
+      let isMax = true
+      for (let dy = -1; dy <= 1 && isMax; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (R[(y + dy) * w + (x + dx)] > v) {
+            isMax = false
+            break
+          }
+        }
+      }
+      if (isMax) corners.push({ x, y, r: v })
+    }
+  }
+  // 按响应排序 + 最小间距抑制 + 数量上限
+  corners.sort((a, b) => b.r - a.r)
+  const picked: { x: number; y: number; r: number }[] = []
+  for (const c of corners) {
+    let far = true
+    for (const p2 of picked) {
+      if (Math.hypot(p2.x - c.x, p2.y - c.y) < 12) {
+        far = false
+        break
+      }
+    }
+    if (far) picked.push(c)
+    if (picked.length >= 500) break
+  }
+  return { corners: picked, response }
+}
+
+/** 在原图上标记角点（红色小菱形） */
+export function markCorners(src: ImageData, corners: { x: number; y: number }[]): ImageData {
+  const out = cloneImageData(src)
+  const w = src.width
+  const h = src.height
+  for (const c of corners) {
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        if (Math.abs(dx) + Math.abs(dy) > 3) continue
+        const xx = c.x + dx
+        const yy = c.y + dy
+        if (xx < 0 || xx >= w || yy < 0 || yy >= h) continue
+        const i = (yy * w + xx) * 4
+        out.data[i] = 255
+        out.data[i + 1] = 40
+        out.data[i + 2] = 40
+      }
+    }
+  }
+  return out
+}
+
+/** 匹配结果：a/b 为左右图关键点下标 */
+export interface MatchPair {
+  a: number
+  b: number
+  /** 描述子距离（越小越相似） */
+  dist: number
+}
+
+/** 特征点匹配结果 */
+export interface MatchResult {
+  /** 匹配点对 */
+  matches: MatchPair[]
+  /** 左图关键点 */
+  leftPts: { x: number; y: number }[]
+  /** 右图关键点 */
+  rightPts: { x: number; y: number }[]
+  /** 拼接可视化图（左右并排 + 绿色匹配连线） */
+  visual: ImageData
+}
+
+/** 像素级画线（Bresenham） */
+function drawLine(img: ImageData, x0: number, y0: number, x1: number, y1: number, color: [number, number, number]) {
+  const w = img.width
+  const h = img.height
+  const d = img.data
+  const dx = Math.abs(x1 - x0)
+  const dy = Math.abs(y1 - y0)
+  const sx = x0 < x1 ? 1 : -1
+  const sy = y0 < y1 ? 1 : -1
+  let err = dx - dy
+  let x = x0
+  let y = y0
+  for (;;) {
+    if (x >= 0 && x < w && y >= 0 && y < h) {
+      const i = (y * w + x) * 4
+      d[i] = color[0]
+      d[i + 1] = color[1]
+      d[i + 2] = color[2]
+    }
+    if (x === x1 && y === y1) break
+    const e2 = 2 * err
+    if (e2 > -dy) {
+      err -= dy
+      x += sx
+    }
+    if (e2 < dx) {
+      err += dx
+      y += sy
+    }
+  }
+}
+
+/**
+ * 简化版特征点匹配（演示 SIFT 匹配思想）：
+ * ① Harris 角点取 top N 作为关键点（间距抑制）
+ * ② 描述子：关键点周围 16×16 灰度 patch 减均值除标准差（照明不变）
+ * ③ 最近邻 + Lowe 比值测试（d1/d2 < ratioThreshold 才保留）
+ * ④ 左右图并排合成，绿色连线显示匹配
+ * 注：patch 描述子未做旋转归一化，预置图像对为平移/缩放变换；完整 SIFT 见过程 Tab。
+ */
+export function matchKeypoints(
+  left: ImageData,
+  right: ImageData,
+  maxPoints: number,
+  ratioThreshold: number,
+): MatchResult {
+  const lg = toGrayscale(left)
+  const rg = toGrayscale(right)
+  const pickPoints = (img: ImageData): { x: number; y: number }[] => {
+    const res = harrisCorners(img, 0.04, 8, 3)
+    const pts: { x: number; y: number }[] = []
+    const PATCH = 16
+    const half = PATCH / 2
+    for (const c of res.corners) {
+      if (c.x < half || c.x >= img.width - half || c.y < half || c.y >= img.height - half) continue
+      pts.push({ x: c.x, y: c.y })
+      if (pts.length >= maxPoints) break
+    }
+    return pts
+  }
+  // patch 描述子：16×16 归一化
+  const describe = (gray: ImageData, pts: { x: number; y: number }[]): Float32Array[] => {
+    const w = gray.width
+    const d = gray.data
+    const PATCH = 16
+    const half = PATCH / 2
+    const descs: Float32Array[] = []
+    for (const p of pts) {
+      const vec = new Float32Array(PATCH * PATCH)
+      let mean = 0
+      for (let dy = 0; dy < PATCH; dy++) {
+        for (let dx = 0; dx < PATCH; dx++) {
+          const v = d[((p.y - half + dy) * w + (p.x - half + dx)) * 4]
+          vec[dy * PATCH + dx] = v
+          mean += v
+        }
+      }
+      mean /= PATCH * PATCH
+      let std = 0
+      for (let i = 0; i < vec.length; i++) {
+        const v = vec[i] - mean
+        vec[i] = v
+        std += v * v
+      }
+      std = Math.sqrt(std / vec.length)
+      if (std > 1e-6) {
+        for (let i = 0; i < vec.length; i++) vec[i] /= std
+      }
+      descs.push(vec)
+    }
+    return descs
+  }
+  const leftPts = pickPoints(left)
+  const rightPts = pickPoints(right)
+  const lDesc = describe(lg, leftPts)
+  const rDesc = describe(rg, rightPts)
+  // 暴力最近邻 + 比值测试
+  const matches: MatchPair[] = []
+  const dist2 = (a: Float32Array, b: Float32Array): number => {
+    let s = 0
+    for (let i = 0; i < a.length; i++) {
+      const v = a[i] - b[i]
+      s += v * v
+    }
+    return s
+  }
+  for (let a = 0; a < leftPts.length; a++) {
+    let d1 = Infinity
+    let d2 = Infinity
+    let best = -1
+    for (let b = 0; b < rightPts.length; b++) {
+      const dd = dist2(lDesc[a], rDesc[b])
+      if (dd < d1) {
+        d2 = d1
+        d1 = dd
+        best = b
+      } else if (dd < d2) {
+        d2 = dd
+      }
+    }
+    if (best >= 0 && d2 > 1e-9 && Math.sqrt(d1 / d2) < ratioThreshold) {
+      matches.push({ a, b: best, dist: Math.sqrt(d1) })
+    }
+  }
+  matches.sort((m1, m2) => m1.dist - m2.dist)
+  // 拼接可视化
+  const gap = 24
+  const vw = left.width + gap + right.width
+  const vh = Math.max(left.height, right.height)
+  const visual = new ImageData(vw, vh)
+  const vd = visual.data
+  for (let y = 0; y < left.height; y++) {
+    for (let x = 0; x < left.width; x++) {
+      const si = (y * left.width + x) * 4
+      const di = (y * vw + x) * 4
+      vd[di] = left.data[si]
+      vd[di + 1] = left.data[si + 1]
+      vd[di + 2] = left.data[si + 2]
+      vd[di + 3] = 255
+    }
+  }
+  const rx0 = left.width + gap
+  for (let y = 0; y < right.height; y++) {
+    for (let x = 0; x < right.width; x++) {
+      const si = (y * right.width + x) * 4
+      const di = (y * vw + (rx0 + x)) * 4
+      vd[di] = right.data[si]
+      vd[di + 1] = right.data[si + 1]
+      vd[di + 2] = right.data[si + 2]
+      vd[di + 3] = 255
+    }
+  }
+  for (const m of matches) {
+    const pa = leftPts[m.a]
+    const pb = rightPts[m.b]
+    drawLine(visual, pa.x, pa.y, rx0 + pb.x, pb.y, [16, 185, 129])
+  }
+  // 端点红色标记
+  const mark = (x: number, y: number) => {
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        if (Math.abs(dx) + Math.abs(dy) > 2) continue
+        const xx = x + dx
+        const yy = y + dy
+        if (xx < 0 || xx >= vw || yy < 0 || yy >= vh) continue
+        const i = (yy * vw + xx) * 4
+        vd[i] = 255
+        vd[i + 1] = 60
+        vd[i + 2] = 60
+      }
+    }
+  }
+  for (const m of matches) {
+    const pa = leftPts[m.a]
+    const pb = rightPts[m.b]
+    mark(pa.x, pa.y)
+    mark(rx0 + pb.x, pb.y)
+  }
+  return { matches, leftPts, rightPts, visual }
+}

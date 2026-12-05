@@ -209,7 +209,7 @@ export const sections: SectionMeta[] = [
           { name: '预置图像对', note: '特征点匹配演示' },
         ],
         highlights: ['LBP 模式直方图', 'HOG 梯度方向可视化', 'SIFT 分步演示 + 匹配连线'],
-        status: 'todo',
+        status: 'ready',
         component: () => img('FeatureExtraction'),
         tasks: ['classification', 'biometrics', 'face'],
         methods: ['feature'],
