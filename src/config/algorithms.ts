@@ -185,7 +185,7 @@ export const sections: SectionMeta[] = [
           { name: '本地上传', note: '任意 JPG/PNG' },
         ],
         highlights: ['算子切换对比', 'Canny 四步分步播放', '双阈值滑块实时调节'],
-        status: 'todo',
+        status: 'ready',
         component: () => img('EdgeDetection'),
         tasks: ['segmentation'],
         methods: ['edge'],

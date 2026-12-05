@@ -672,3 +672,299 @@ export function convolveRaw(src: ImageData, kernel: number[], kSize: number): Ra
   }
   return { r, g, b }
 }
+
+// ==================== 边缘检测 ====================
+
+/** 梯度结果：幅值图（0-255 归一化显示）+ 方向（弧度）+ 原始 Gx/Gy */
+export interface GradientResult {
+  /** 梯度幅值 |∇I|，按整幅最大值归一化到 0-255 */
+  mag: ImageData
+  /** 梯度方向 θ = atan2(Gy, Gx)，弧度（-π ~ π） */
+  angle: Float32Array
+  /** 水平梯度 Gx（未裁剪，未归一化） */
+  gx: Float32Array
+  /** 垂直梯度 Gy（未裁剪，未归一化） */
+  gy: Float32Array
+}
+
+/** 经典算子卷积核（行优先，可直接用于 KernelMatrix 展示） */
+export const ROBERTS_X = [1, 0, 0, -1]
+export const ROBERTS_Y = [0, 1, -1, 0]
+export const SOBEL_X = [-1, 0, 1, -2, 0, 2, -1, 0, 1]
+export const SOBEL_Y = [-1, -2, -1, 0, 0, 0, 1, 2, 1]
+export const PREWITT_X = [-1, 0, 1, -1, 0, 1, -1, 0, 1]
+export const PREWITT_Y = [-1, -1, -1, 0, 0, 0, 1, 1, 1]
+export const LAPLACE_4 = [0, 1, 0, 1, -4, 1, 0, 1, 0]
+
+/** 由 Gx/Gy 生成幅值图（0-255 归一化）与方向数组 */
+function finishGradient(w: number, h: number, gx: Float32Array, gy: Float32Array): GradientResult {
+  let max = 0
+  for (let p = 0; p < w * h; p++) {
+    const m = Math.hypot(gx[p], gy[p])
+    if (m > max) max = m
+  }
+  const scale = max > 0 ? 255 / max : 1
+  const mag = new ImageData(w, h)
+  const angle = new Float32Array(w * h)
+  for (let p = 0; p < w * h; p++) {
+    const m = Math.hypot(gx[p], gy[p]) * scale
+    mag.data[p * 4] = mag.data[p * 4 + 1] = mag.data[p * 4 + 2] = m
+    mag.data[p * 4 + 3] = 255
+    angle[p] = Math.atan2(gy[p], gx[p])
+  }
+  return { mag, angle, gx, gy }
+}
+
+/** 3×3 双核梯度（Sobel/Prewitt 通用）：灰度图上分别卷积 Gx/Gy 核 */
+function gradientWithKernels(src: ImageData, kx: number[], ky: number[], kSize: number): GradientResult {
+  const gray = toGrayscale(src)
+  const w = gray.width
+  const h = gray.height
+  const half = Math.floor(kSize / 2)
+  const d = gray.data
+  const gx = new Float32Array(w * h)
+  const gy = new Float32Array(w * h)
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let sx = 0
+      let sy = 0
+      for (let ky0 = 0; ky0 < kSize; ky0++) {
+        const yy = clampIndex(y + ky0 - half, h)
+        for (let kx0 = 0; kx0 < kSize; kx0++) {
+          const xx = clampIndex(x + kx0 - half, w)
+          const v = d[(yy * w + xx) * 4]
+          sx += kx[ky0 * kSize + kx0] * v
+          sy += ky[ky0 * kSize + kx0] * v
+        }
+      }
+      const p = y * w + x
+      gx[p] = sx
+      gy[p] = sy
+    }
+  }
+  return finishGradient(w, h, gx, gy)
+}
+
+/** Roberts 交叉差分（2×2 对角差分，中心点在 (x+0.5, y+0.5) 处） */
+export function gradientRoberts(src: ImageData): GradientResult {
+  const gray = toGrayscale(src)
+  const w = gray.width
+  const h = gray.height
+  const d = gray.data
+  const gx = new Float32Array(w * h)
+  const gy = new Float32Array(w * h)
+  for (let y = 0; y < h; y++) {
+    const y1 = clampIndex(y + 1, h)
+    for (let x = 0; x < w; x++) {
+      const x1 = clampIndex(x + 1, w)
+      const i00 = (y * w + x) * 4
+      const i10 = (y * w + x1) * 4
+      const i01 = (y1 * w + x) * 4
+      const i11 = (y1 * w + x1) * 4
+      const p = y * w + x
+      gx[p] = d[i11] - d[i00]
+      gy[p] = d[i01] - d[i10]
+    }
+  }
+  return finishGradient(w, h, gx, gy)
+}
+
+/** Sobel 算子：差分核 × 平滑核 [[1],[2],[1]]，抑制噪声的同时求梯度 */
+export function gradientSobel(src: ImageData): GradientResult {
+  return gradientWithKernels(src, SOBEL_X, SOBEL_Y, 3)
+}
+
+/** Prewitt 算子：与 Sobel 结构相同，平滑系数为 1，计算更简单但对噪声更敏感 */
+export function gradientPrewitt(src: ImageData): GradientResult {
+  return gradientWithKernels(src, PREWITT_X, PREWITT_Y, 3)
+}
+
+/** 拉普拉斯二阶算子（4 邻域）：取绝对值并按最大值归一化显示 */
+export function laplaceEdge(src: ImageData): ImageData {
+  const gray = toGrayscale(src)
+  const w = gray.width
+  const h = gray.height
+  const d = gray.data
+  const raw = new Float32Array(w * h)
+  let max = 0
+  for (let y = 0; y < h; y++) {
+    const yu = clampIndex(y - 1, h)
+    const yd = clampIndex(y + 1, h)
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4
+      const xl = clampIndex(x - 1, w)
+      const xr = clampIndex(x + 1, w)
+      // ∇² = 4·f(x,y) − 上 − 下 − 左 − 右（等价于 LAPLACE_4 核取负）
+      const lap = 4 * d[i] - d[(yu * w + x) * 4] - d[(yd * w + x) * 4] - d[(y * w + xl) * 4] - d[(y * w + xr) * 4]
+      const v = Math.abs(lap)
+      raw[y * w + x] = v
+      if (v > max) max = v
+    }
+  }
+  const out = new ImageData(w, h)
+  const scale = max > 0 ? 255 / max : 1
+  for (let p = 0, i = 0; p < w * h; p++, i += 4) {
+    const v = raw[p] * scale
+    out.data[i] = out.data[i + 1] = out.data[i + 2] = v
+    out.data[i + 3] = 255
+  }
+  return out
+}
+
+/** Float32 数组取绝对值后按最大值归一化为 0-255 灰度图（Gx/Gy 可视化用） */
+export function absFloatToImageData(arr: Float32Array, w: number, h: number): ImageData {
+  let max = 0
+  for (let p = 0; p < arr.length; p++) {
+    const v = Math.abs(arr[p])
+    if (v > max) max = v
+  }
+  const scale = max > 0 ? 255 / max : 1
+  const out = new ImageData(w, h)
+  for (let p = 0, i = 0; p < arr.length; p++, i += 4) {
+    const v = arr[p] * scale
+    out.data[i] = out.data[i + 1] = out.data[i + 2] = v
+    out.data[i + 3] = 255
+  }
+  return out
+}
+
+/** 幅值二值化：≥ threshold 判为边缘（255），否则为背景（0） */
+export function thresholdMagnitude(mag: ImageData, threshold: number): ImageData {
+  const out = new ImageData(mag.width, mag.height)
+  const d = mag.data
+  const o = out.data
+  for (let i = 0; i < d.length; i += 4) {
+    const v = d[i] >= threshold ? 255 : 0
+    o[i] = o[i + 1] = o[i + 2] = v
+    o[i + 3] = 255
+  }
+  return out
+}
+
+/** 梯度方向可视化：色相编码方向（0-360°），明度编码幅值强度 */
+export function directionHueImage(angle: Float32Array, magArr: Float32Array, w: number, h: number): ImageData {
+  let max = 0
+  for (let p = 0; p < magArr.length; p++) {
+    const v = Math.abs(magArr[p])
+    if (v > max) max = v
+  }
+  const scale = max > 0 ? 1 / max : 1
+  const out = new ImageData(w, h)
+  for (let p = 0, i = 0; p < w * h; p++, i += 4) {
+    const deg = ((angle[p] * 180) / Math.PI + 360) % 360
+    const v = magArr[p] * scale
+    const [r, g, b] = hsvToRgbSingle(deg, 1, 0.15 + 0.85 * v)
+    out.data[i] = r
+    out.data[i + 1] = g
+    out.data[i + 2] = b
+    out.data[i + 3] = 255
+  }
+  return out
+}
+
+/** Canny 四步中间结果 */
+export interface CannySteps {
+  /** ① 高斯平滑 */
+  smooth: ImageData
+  /** ② 梯度幅值（0-255 归一化显示） */
+  mag: ImageData
+  /** 梯度方向（弧度），供方向可视化 */
+  angle: Float32Array
+  /** ③ 非极大值抑制后的幅值（细线） */
+  nms: ImageData
+  /** ④ 双阈值 + 滞后连接的最终二值边缘 */
+  result: ImageData
+}
+
+/** NMS：梯度方向量化到 4 个扇区，沿方向比较相邻像素，非局部极大值置 0 */
+function nonMaxSuppress(w: number, h: number, mag: Float32Array, angle: Float32Array): Float32Array {
+  const out = new Float32Array(w * h)
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const p = y * w + x
+      const a = ((angle[p] * 180) / Math.PI + 360) % 180 // 方向对称，只取 0-180
+      let n1: number
+      let n2: number
+      if (a < 22.5 || a >= 157.5) {
+        // 0°：水平方向 → 比较左右
+        n1 = y * w + (x - 1)
+        n2 = y * w + (x + 1)
+      } else if (a < 67.5) {
+        // 45°：比较左上-右下
+        n1 = (y - 1) * w + (x + 1)
+        n2 = (y + 1) * w + (x - 1)
+      } else if (a < 112.5) {
+        // 90°：垂直方向 → 比较上下
+        n1 = (y - 1) * w + x
+        n2 = (y + 1) * w + x
+      } else {
+        // 135°：比较右上-左下
+        n1 = (y - 1) * w + (x - 1)
+        n2 = (y + 1) * w + (x + 1)
+      }
+      out[p] = mag[p] >= mag[n1] && mag[p] >= mag[n2] ? mag[p] : 0
+    }
+  }
+  return out
+}
+
+/** 双阈值 + 滞后连接：≥high 为强边缘，low~high 且与强边缘 8 邻域连通者保留 */
+function hysteresisConnect(w: number, h: number, nms: Float32Array, low: number, high: number): ImageData {
+  const strong = new Uint8Array(w * h)
+  const stack: number[] = []
+  for (let p = 0; p < w * h; p++) {
+    if (nms[p] >= high) {
+      strong[p] = 1
+      stack.push(p)
+    }
+  }
+  // 8 邻域 BFS：弱边缘若与强边缘连通则升为强边缘
+  while (stack.length) {
+    const p = stack.pop()!
+    const x = p % w
+    const y = Math.floor(p / w)
+    for (let dy = -1; dy <= 1; dy++) {
+      const yy = y + dy
+      if (yy < 0 || yy >= h) continue
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue
+        const xx = x + dx
+        if (xx < 0 || xx >= w) continue
+        const q = yy * w + xx
+        if (strong[q] === 0 && nms[q] >= low) {
+          strong[q] = 1
+          stack.push(q)
+        }
+      }
+    }
+  }
+  const out = new ImageData(w, h)
+  for (let p = 0, i = 0; p < w * h; p++, i += 4) {
+    const v = strong[p] ? 255 : 0
+    out.data[i] = out.data[i + 1] = out.data[i + 2] = v
+    out.data[i + 3] = 255
+  }
+  return out
+}
+
+/**
+ * Canny 边缘检测四步：
+ * ① 高斯平滑去噪 → ② Sobel 梯度幅值与方向 → ③ 非极大值抑制细化边缘 → ④ 双阈值 + 滞后连接
+ * 幅值先按整幅最大值归一化到 0-255，low/high 阈值因此也在 0-255 尺度上调节。
+ */
+export function canny(src: ImageData, sigma: number, low: number, high: number): CannySteps {
+  const smooth = gaussianFilter(src, 5, sigma)
+  const grad = gradientSobel(smooth)
+  const w = src.width
+  const h = src.height
+  const magV = new Float32Array(w * h)
+  for (let p = 0; p < w * h; p++) magV[p] = grad.mag.data[p * 4]
+  const nmsV = nonMaxSuppress(w, h, magV, grad.angle)
+  const nms = new ImageData(w, h)
+  for (let p = 0, i = 0; p < w * h; p++, i += 4) {
+    nms.data[i] = nms.data[i + 1] = nms.data[i + 2] = nmsV[p]
+    nms.data[i + 3] = 255
+  }
+  const result = hysteresisConnect(w, h, nmsV, low, high)
+  return { smooth, mag: grad.mag, angle: grad.angle, nms, result }
+}
