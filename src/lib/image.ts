@@ -627,3 +627,48 @@ export function unsharpMask(src: ImageData, k: number, kSize: number, sigma: num
   }
   return out
 }
+
+// ==================== 卷积实验室 ====================
+
+export interface RawConvolveResult {
+  r: Float32Array
+  g: Float32Array
+  b: Float32Array
+}
+
+/**
+ * 通用 2D 卷积（不裁剪输出）：三通道分别与 kernel（kSize×kSize，行优先）卷积，
+ * 返回 Float32Array（保留负值/超范围值，供卷积实验室按显示模式可视化）。
+ */
+export function convolveRaw(src: ImageData, kernel: number[], kSize: number): RawConvolveResult {
+  const w = src.width
+  const h = src.height
+  const half = Math.floor(kSize / 2)
+  const sd = src.data
+  const r = new Float32Array(w * h)
+  const g = new Float32Array(w * h)
+  const b = new Float32Array(w * h)
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let sr = 0
+      let sg = 0
+      let sb = 0
+      for (let ky = 0; ky < kSize; ky++) {
+        const yy = clampIndex(y + ky - half, h)
+        for (let kx = 0; kx < kSize; kx++) {
+          const xx = clampIndex(x + kx - half, w)
+          const wgt = kernel[ky * kSize + kx]
+          const idx = (yy * w + xx) * 4
+          sr += wgt * sd[idx]
+          sg += wgt * sd[idx + 1]
+          sb += wgt * sd[idx + 2]
+        }
+      }
+      const p = y * w + x
+      r[p] = sr
+      g[p] = sg
+      b[p] = sb
+    }
+  }
+  return { r, g, b }
+}
