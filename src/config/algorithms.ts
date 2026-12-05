@@ -91,7 +91,7 @@ export const sections: SectionMeta[] = [
           { name: '本地上传', note: '任意 JPG/PNG' },
         ],
         highlights: ['通道分离查看', '颜色空间实时切换', '直方图联动'],
-        status: 'todo',
+        status: 'ready',
         component: () => img('ImageRepresentation'),
         tasks: [],
         methods: [],
