@@ -7,7 +7,6 @@ const taskEntry: Record<string, string> = {
   segmentation: 'image-segmentation',
   detection: 'object-detection',
   biometrics: 'fingerprint-recognition',
-  face: 'face-recognition',
   tracking: 'object-tracking',
 }
 

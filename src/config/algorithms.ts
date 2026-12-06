@@ -50,7 +50,6 @@ export const taskList = [
   { id: 'segmentation', name: '图像分割' },
   { id: 'detection', name: '目标检测' },
   { id: 'biometrics', name: '生物特征识别' },
-  { id: 'face', name: '人脸识别' },
   { id: 'tracking', name: '目标跟踪' },
 ] as const
 
@@ -313,10 +312,10 @@ export const sections: SectionMeta[] = [
           { name: '摄像头实时', note: 'Viola-Jones / YOLO 实时检测' },
         ],
         highlights: ['IoU 计算器', 'NMS 过程动画', '摄像头实时检测'],
-        status: 'todo',
+        status: 'ready',
         component: () => img('ObjectDetection'),
         tasks: ['detection'],
-        methods: [],
+        methods: ['feature'],
       },
       {
         id: 'fingerprint-recognition',
@@ -340,30 +339,6 @@ export const sections: SectionMeta[] = [
         status: 'todo',
         component: () => img('FingerprintRecognition'),
         tasks: ['biometrics'],
-        methods: [],
-      },
-      {
-        id: 'face-recognition',
-        name: '人脸识别',
-        nameEn: 'Face Recognition',
-        summary: 'Eigenfaces/LBP 传统识别 + 摄像头注册建库实时识别',
-        description:
-          '实用模块：用笔记本摄像头采集数人照片注册建库，浏览器内实时检测人脸并识别身份、显示相似度。传统路线对照：Eigenfaces（PCA 特征脸可视化）与 LBP 直方图识别（课件 ch6.5）。附 FaceNet 三元组损失与 ArcFace 角度间隔原理动画。',
-        tags: ['传统', '深度学习', '摄像头', '实用模块'],
-        points: [
-          'Eigenfaces：PCA 降维后最近邻分类，特征脸可视化',
-          'LBP 分块直方图 + 卡方距离',
-          'FaceNet：128 维嵌入 + Triplet Loss 度量学习',
-          'ArcFace：归一化超球面 + 角度间隔 m',
-        ],
-        datasets: [
-          { name: '摄像头自采小库（3~10 人）', note: '注册-识别全流程' },
-          { name: 'ORL 人脸库', note: '40 人，Eigenfaces 演示' },
-        ],
-        highlights: ['现场注册现场识别', '相似度实时显示', '特征脸可视化'],
-        status: 'todo',
-        component: () => img('FaceRecognition'),
-        tasks: ['face'],
         methods: [],
       },
       {
