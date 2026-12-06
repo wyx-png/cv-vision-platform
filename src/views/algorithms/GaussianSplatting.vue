@@ -19,6 +19,7 @@ import {
   parsePoints3DBin,
   renderPointCloud,
   cloudStats,
+  fitViewDist,
   type GsPointCloud,
 } from '@/lib/gs'
 
@@ -220,11 +221,24 @@ const pcCanvas = ref<HTMLCanvasElement | null>(null)
 const cloud = ref<GsPointCloud | null>(null)
 const pcBusy = ref(false)
 const pcError = ref('')
-const densityId = ref<DensityId>('mid')
-const pointSize = ref(1.3)
+const densityId = ref<DensityId>('dense')
+const pointSize = ref(2.8)
 const autoRotate = ref(true)
 
-const view = reactive({ yaw: 0.7, pitch: 0.12, dist: 2.9, fovDeg: 50 })
+// 初始角度：3/4 俯视（43°），距离由 fitViewDist 按画布尺寸自动适配
+const view = reactive({ yaw: 0.1, pitch: 0.75, dist: 2.4, fovDeg: 50 })
+const initialYaw = view.yaw
+const initialPitch = view.pitch
+let fittedDist = 0
+let fittedW = 0
+let fittedH = 0
+
+function resetView() {
+  view.yaw = initialYaw
+  view.pitch = initialPitch
+  view.dist = fittedDist > 0 ? fittedDist : view.dist
+  view.fovDeg = 50
+}
 
 const stats = computed(() => (cloud.value ? cloudStats(cloud.value) : []))
 
@@ -247,19 +261,39 @@ function drawCloud() {
     canvas.width = pw
     canvas.height = ph
   }
+  // 首次渲染/画布尺寸变化时自动适配相机距离，让点云充满画布
+  if (fittedW !== pw || fittedH !== ph) {
+    fittedDist = fitViewDist(cloud.value, pw, ph, view.yaw, view.pitch, view.fovDeg, 0.7)
+    view.dist = fittedDist
+    fittedW = pw
+    fittedH = ph
+  }
   const ctx = canvas.getContext('2d')
   if (!ctx) return
   renderPointCloud(ctx, cloud.value, view, pw, ph, densityMap[densityId.value], pointSize.value * dpr)
 }
 
+// 按需重绘：视角/参数变化或自动旋转时才画，静止时零开销
+let needDraw = true
+
+function requestDraw() {
+  needDraw = true
+}
+
 function loop(t: number) {
   if (lastT > 0 && autoRotate.value && !dragging) {
     view.yaw += ((t - lastT) / 16.7) * 0.006
+    needDraw = true
   }
   lastT = t
-  drawCloud()
+  if (needDraw) {
+    drawCloud()
+    needDraw = false
+  }
   rafId = requestAnimationFrame(loop)
 }
+
+watch([() => view.yaw, () => view.pitch, () => view.dist, () => view.fovDeg, pointSize, densityId], requestDraw)
 
 async function onPcMounted() {
   if (!cloud.value && !pcBusy.value) {
@@ -278,6 +312,7 @@ async function onPcMounted() {
   }
   if (rafId === 0) {
     lastT = 0
+    needDraw = true
     rafId = requestAnimationFrame(loop)
   }
 }
@@ -470,6 +505,13 @@ C = Σᵢ cᵢ · αᵢ · Πⱼ<ᵢ (1 - αⱼ)
               <span>自动旋转</span>
               <input v-model="autoRotate" type="checkbox" class="h-4 w-4 accent-brand-600" />
             </label>
+            <button
+              type="button"
+              class="w-full cursor-pointer rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-xs font-medium text-stone-600 transition-colors hover:border-brand-300"
+              @click="resetView"
+            >
+              重置视角
+            </button>
             <p class="text-[11px] leading-relaxed text-stone-400">
               拖拽旋转视角，滚轮缩放。"全部"约 3.4 万点（浏览器软件渲染，低端设备建议中等密度）。
             </p>

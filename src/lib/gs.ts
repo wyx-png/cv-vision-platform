@@ -19,6 +19,10 @@ export interface GsPointCloud {
   bboxMax: [number, number, number]
   /** 平均 track 长度（每个 3D 点由几张图的 2D 观测三角化而来） */
   trackAvg: number
+  /** 亮度对比度增强用：5% 分位（用于暗部拉伸，暗室拍摄的点云颜色普遍偏暗） */
+  contrastLo: number
+  /** 亮度对比度增强用：98% 分位 */
+  contrastHi: number
 }
 
 /**
@@ -86,6 +90,15 @@ export function parsePoints3DBin(buffer: ArrayBuffer): GsPointCloud {
     xyz[i * 3 + 2] = (xyz[i * 3 + 2] - cz) * s
   }
 
+  // 亮度分位统计：5% / 98%（暗室拍摄的点云颜色普遍偏暗，用于渲染时对比度拉伸）
+  const lum = new Float32Array(count)
+  for (let i = 0; i < count; i++) {
+    lum[i] = 0.3 * rgb[i * 3] + 0.59 * rgb[i * 3 + 1] + 0.11 * rgb[i * 3 + 2]
+  }
+  const sorted = Array.from(lum).sort((a, b) => a - b)
+  const contrastLo = sorted[Math.floor(count * 0.05)]
+  const contrastHi = sorted[Math.min(count - 1, Math.floor(count * 0.98))]
+
   return {
     count,
     xyz,
@@ -93,6 +106,8 @@ export function parsePoints3DBin(buffer: ArrayBuffer): GsPointCloud {
     bboxMin: [minX, minY, minZ],
     bboxMax: [maxX, maxY, maxZ],
     trackAvg: trackSum / count,
+    contrastLo,
+    contrastHi,
   }
 }
 
@@ -134,9 +149,6 @@ export function renderPointCloud(
   sampleStride: number,
   pointRadius: number,
 ): GsRenderStats {
-  // 背景（深色，突出点云）
-  ctx.fillStyle = '#0c0a09'
-  ctx.fillRect(0, 0, w, h)
   if (cloud.count === 0) return { drawn: 0, culled: 0 }
 
   // 采样点下标（均匀步进）
@@ -182,7 +194,8 @@ export function renderPointCloud(
     const s = f / depth
     px[k] = w / 2 + x1 * s
     py[k] = h / 2 - y2 * s
-    pr[k] = Math.max(0.6, pointRadius * s)
+    // 点大小定义为"点云中心（depth = dist）处的屏幕像素半径"，随深度近大远小
+    pr[k] = Math.max(0.6, (pointRadius * view.dist) / depth)
     pz[k] = z2 // z2 越大离相机越近
     order[k] = k
   }
@@ -190,9 +203,20 @@ export function renderPointCloud(
   // 深度排序：远（z2 小）先画，近（z2 大）后画覆盖
   order.sort((a, b) => pz[a] - pz[b])
 
-  // ImageData 光栅化
+  // 颜色对比度拉伸查找表（暗室拍摄点云偏暗：把 [lo, hi] 拉伸到全范围）
+  const span = Math.max(30, cloud.contrastHi - cloud.contrastLo)
+  const lut = new Uint8Array(256)
+  for (let v = 0; v < 256; v++) {
+    const t = ((v - cloud.contrastLo) / span) * 255
+    lut[v] = t < 0 ? 0 : t > 255 ? 255 : Math.round(t)
+  }
+
+  // ImageData 光栅化（注意：createImageData 初始 alpha=0，
+  // 必须先整体填充不透明背景，否则 putImageData 会把画布铺成透明）
   const img = ctx.createImageData(w, h)
   const data = img.data
+  const u32 = new Uint32Array(data.buffer)
+  u32.fill(0xff090a0c) // ABGR：#0c0a09 不透明
   for (let k = 0; k < n; k++) {
     const m = order[k]
     if (pz[m] < 0) continue // 被裁剪
@@ -200,9 +224,9 @@ export function renderPointCloud(
     const cy0 = py[m]
     const r = pr[m]
     const ci = idx[m] * 3
-    const cr = cloud.rgb[ci]
-    const cg = cloud.rgb[ci + 1]
-    const cb = cloud.rgb[ci + 2]
+    const cr = lut[cloud.rgb[ci]]
+    const cg = lut[cloud.rgb[ci + 1]]
+    const cb = lut[cloud.rgb[ci + 2]]
     const r2 = r * r
     const x0 = Math.floor(cx0 - r)
     const x1 = Math.floor(cx0 + r)
@@ -241,4 +265,65 @@ export function cloudStats(cloud: GsPointCloud): { text: string }[] {
     { text: `平均 track 长度：${cloud.trackAvg.toFixed(2)}（每点平均被 5 幅左右图像共同观测）` },
     { text: `包围盒尺寸（归一化前）：${size}` },
   ]
+}
+
+/**
+ * 自动适配视角：给定 yaw/pitch 角度与画布尺寸，二分求解相机距离 dist，
+ * 使点云屏幕包围盒占画布 min(w,h) 的 targetRatio（默认 55%）。
+ * 保证物体始终完整可见且充满画面，无需手动调距离。
+ */
+export function fitViewDist(
+  cloud: GsPointCloud,
+  w: number,
+  h: number,
+  yaw: number,
+  pitch: number,
+  fovDeg: number,
+  targetRatio = 0.55,
+): number {
+  const cy = Math.cos(yaw)
+  const sy = Math.sin(yaw)
+  const cp = Math.cos(pitch)
+  const sp = Math.sin(pitch)
+  const f = Math.min(w, h) / 2 / Math.tan((fovDeg * Math.PI) / 360)
+
+  // 抽样点的旋转结果（旋转与 dist 无关，只算一次）
+  const step = Math.max(1, Math.floor(cloud.count / 3000))
+  const n = Math.ceil(cloud.count / step)
+  const rx = new Float32Array(n)
+  const ry = new Float32Array(n)
+  const rz = new Float32Array(n)
+  let z2max = 0
+  for (let k = 0; k < n; k++) {
+    const i = Math.min(k * step, cloud.count - 1)
+    const x = cloud.xyz[i * 3]
+    const y = cloud.xyz[i * 3 + 1]
+    const z = cloud.xyz[i * 3 + 2]
+    const x1 = x * cy + z * sy
+    const z1 = -x * sy + z * cy
+    rx[k] = x1
+    ry[k] = y * cp - z1 * sp
+    rz[k] = y * sp + z1 * cp
+    if (rz[k] > z2max) z2max = rz[k]
+  }
+
+  // dist 越小点越大；ratio(dist) 单调递减。二分求目标占比。
+  let lo = 1.1 + z2max // 下限：保证最近点 depth ≥ 1.1（不触发 cull）
+  let hi = lo * 8
+  for (let iter = 0; iter < 16; iter++) {
+    const mid = (lo + hi) / 2
+    let mx = 0
+    let my = 0
+    for (let k = 0; k < n; k++) {
+      const s = f / (mid - rz[k])
+      const ax = Math.abs(rx[k]) * s / (w / 2)
+      const ay = Math.abs(ry[k]) * s / (h / 2)
+      if (ax > mx) mx = ax
+      if (ay > my) my = ay
+    }
+    const ratio = Math.max(mx, my)
+    if (ratio > targetRatio) lo = mid
+    else hi = mid
+  }
+  return hi
 }
