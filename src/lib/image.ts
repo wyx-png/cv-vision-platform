@@ -1978,3 +1978,269 @@ export function buildPanorama(
     stitchedWeighted: blendPanorama(left, warped, 'weighted'),
   }
 }
+
+// ==================== 图像分割 ====================
+
+/** K-Means 颜色聚类分割结果 */
+export interface KmeansSegResult {
+  /** 每个像素所属簇号（0..k-1，长度 w*h） */
+  labels: Uint8Array
+  /** k 个簇中心颜色 [r,g,b] */
+  centers: number[][]
+  /** 每轮迭代的 SSE（采样样本上的误差平方和） */
+  sse: number[]
+  /** 实际迭代轮数 */
+  iters: number
+}
+
+function segDist2(r1: number, g1: number, b1: number, c: number[]): number {
+  return (r1 - c[0]) ** 2 + (g1 - c[1]) ** 2 + (b1 - c[2]) ** 2
+}
+
+/**
+ * K-Means 颜色聚类分割：把像素按 RGB 颜色聚成 k 类
+ * 流程：kmeans++ 初始化 → 迭代「分配样本 → 更新中心」直到中心不再移动 → 全图分配标签
+ * sampleStep 控制训练采样步长（大图加速，颜色连续区域信息冗余大）
+ */
+export function kmeansPixels(src: ImageData, k: number, maxIter = 15, sampleStep = 4): KmeansSegResult {
+  const { data, width: w, height: h } = src
+  const n = w * h
+
+  // 1) 步长采样训练像素
+  const sw = Math.ceil(w / sampleStep)
+  const sh = Math.ceil(h / sampleStep)
+  const sr = new Float32Array(sw * sh * 3)
+  let m = 0
+  for (let y = 0; y < h; y += sampleStep) {
+    for (let x = 0; x < w; x += sampleStep) {
+      const p = (y * w + x) * 4
+      sr[m * 3] = data[p]
+      sr[m * 3 + 1] = data[p + 1]
+      sr[m * 3 + 2] = data[p + 2]
+      m++
+    }
+  }
+
+  // 2) kmeans++ 初始化：首个中心随机，后续按「到最近中心距离平方」加权抽取
+  const centers: number[][] = []
+  const first = Math.floor(Math.random() * m) * 3
+  centers.push([sr[first], sr[first + 1], sr[first + 2]])
+  const initDists = new Float64Array(m)
+  while (centers.length < k) {
+    let sumD = 0
+    for (let i = 0; i < m; i++) {
+      let best = Infinity
+      for (let c = 0; c < centers.length; c++) {
+        const d = segDist2(sr[i * 3], sr[i * 3 + 1], sr[i * 3 + 2], centers[c])
+        if (d < best) best = d
+      }
+      initDists[i] = best
+      sumD += best
+    }
+    let r = Math.random() * sumD
+    let idx = m - 1
+    for (let i = 0; i < m; i++) {
+      r -= initDists[i]
+      if (r <= 0) {
+        idx = i
+        break
+      }
+    }
+    centers.push([sr[idx * 3], sr[idx * 3 + 1], sr[idx * 3 + 2]])
+  }
+
+  // 3) 迭代：分配样本 → 更新中心
+  const assign = new Int32Array(m)
+  const counts = new Int32Array(k)
+  const sums = new Float64Array(k * 3)
+  const sse: number[] = []
+  let iters = 0
+  for (; iters < maxIter; iters++) {
+    counts.fill(0)
+    sums.fill(0)
+    let roundSse = 0
+    for (let i = 0; i < m; i++) {
+      const r = sr[i * 3]
+      const g = sr[i * 3 + 1]
+      const b = sr[i * 3 + 2]
+      let best = 0
+      let bestD = Infinity
+      for (let c = 0; c < k; c++) {
+        const d = segDist2(r, g, b, centers[c])
+        if (d < bestD) {
+          bestD = d
+          best = c
+        }
+      }
+      assign[i] = best
+      roundSse += bestD
+      counts[best]++
+      sums[best * 3] += r
+      sums[best * 3 + 1] += g
+      sums[best * 3 + 2] += b
+    }
+    sse.push(roundSse)
+
+    let moved = 0
+    for (let c = 0; c < k; c++) {
+      if (counts[c] === 0) continue
+      const nr = sums[c * 3] / counts[c]
+      const ng = sums[c * 3 + 1] / counts[c]
+      const nb = sums[c * 3 + 2] / counts[c]
+      moved += (nr - centers[c][0]) ** 2 + (ng - centers[c][1]) ** 2 + (nb - centers[c][2]) ** 2
+      centers[c] = [nr, ng, nb]
+    }
+    if (moved < 0.1) {
+      iters++
+      break
+    }
+  }
+
+  // 4) 全图逐像素分配标签
+  const labels = new Uint8Array(n)
+  for (let i = 0; i < n; i++) {
+    const r = data[i * 4]
+    const g = data[i * 4 + 1]
+    const b = data[i * 4 + 2]
+    let best = 0
+    let bestD = Infinity
+    for (let c = 0; c < k; c++) {
+      const d = segDist2(r, g, b, centers[c])
+      if (d < bestD) {
+        bestD = d
+        best = c
+      }
+    }
+    labels[i] = best
+  }
+
+  return { labels, centers, sse, iters }
+}
+
+/** 把聚类标签 + 簇中心颜色还原成分割结果图（每像素画成其簇中心的纯色） */
+export function labelsToImage(src: ImageData, labels: Uint8Array, centers: number[][]): ImageData {
+  const out = cloneImageData(src)
+  const n = src.width * src.height
+  for (let i = 0; i < n; i++) {
+    const c = centers[labels[i]]
+    out.data[i * 4] = c[0]
+    out.data[i * 4 + 1] = c[1]
+    out.data[i * 4 + 2] = c[2]
+  }
+  return out
+}
+
+/**
+ * 最大类间方差法（Otsu）求最优二值化阈值
+ * 遍历 0..255，最大化类间方差 σ²(t) = w0·w1·(μ0-μ1)²（w 为类占比，μ 为类均值）
+ */
+export function otsuThreshold(src: ImageData): number {
+  const hist = computeHistogram(src, 'gray')
+  const total = hist.reduce((a, b) => a + b, 0)
+  if (total === 0) return 128
+  let sumAll = 0
+  for (let i = 0; i < 256; i++) sumAll += i * hist[i]
+  let w0 = 0
+  let sum0 = 0
+  let bestT = 0
+  let bestVar = -1
+  for (let t = 0; t < 256; t++) {
+    w0 += hist[t]
+    if (w0 === 0) continue
+    const w1 = total - w0
+    if (w1 === 0) break
+    sum0 += t * hist[t]
+    const mu0 = sum0 / w0
+    const mu1 = (sumAll - sum0) / w1
+    const v = w0 * w1 * (mu0 - mu1) ** 2
+    if (v > bestVar) {
+      bestVar = v
+      bestT = t
+    }
+  }
+  return bestT
+}
+
+/** 灰度阈值二值化：灰度 > t 记 255（白），其余 0；invert 交换前景/背景 */
+export function thresholdBinary(src: ImageData, t: number, invert = false): ImageData {
+  const gray = toGrayscale(src)
+  const out = cloneImageData(gray)
+  const n = gray.width * gray.height
+  for (let i = 0; i < n; i++) {
+    const v = gray.data[i * 4]
+    const bin = (v > t) !== invert ? 255 : 0
+    out.data[i * 4] = bin
+    out.data[i * 4 + 1] = bin
+    out.data[i * 4 + 2] = bin
+  }
+  return out
+}
+
+/** 区域生长结果 */
+export interface RegionGrowResult {
+  /** 0/1 掩膜（长度 w*h），1 表示属于生长区域 */
+  mask: Uint8Array
+  /** 像素加入区域的顺序（像素下标数组），用于生长过程动画 */
+  order: Int32Array
+}
+
+/**
+ * 区域生长：从种子点出发，把颜色与种子相近的连通像素逐步合并进区域
+ * 8 邻域 BFS 扩张，相似性准则为 RGB 欧氏距离 ≤ tolerance
+ */
+export function regionGrow(src: ImageData, seedX: number, seedY: number, tolerance: number): RegionGrowResult {
+  const { data, width: w, height: h } = src
+  const n = w * h
+  const sp = (seedY * w + seedX) * 4
+  const sr = data[sp]
+  const sg = data[sp + 1]
+  const sb = data[sp + 2]
+  const mask = new Uint8Array(n)
+  const order = new Int32Array(n)
+  const queue = new Int32Array(n)
+  let head = 0
+  let tail = 0
+  let cnt = 0
+  const seed = seedY * w + seedX
+  mask[seed] = 1
+  order[cnt++] = seed
+  queue[tail++] = seed
+  const tol2 = tolerance * tolerance
+  while (head < tail) {
+    const cur = queue[head++]
+    const cx = cur % w
+    const cy = (cur - cx) / w
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = cy + dy
+      if (ny < 0 || ny >= h) continue
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue
+        const nx = cx + dx
+        if (nx < 0 || nx >= w) continue
+        const ni = ny * w + nx
+        if (mask[ni]) continue
+        const p = ni * 4
+        const d = (data[p] - sr) ** 2 + (data[p + 1] - sg) ** 2 + (data[p + 2] - sb) ** 2
+        if (d <= tol2) {
+          mask[ni] = 1
+          order[cnt++] = ni
+          queue[tail++] = ni
+        }
+      }
+    }
+  }
+  return { mask, order: order.subarray(0, cnt) }
+}
+
+/** 掩膜高亮：区域内保留原色，区域外按 dim 变暗，直观展示分割出的目标 */
+export function highlightMask(src: ImageData, mask: Uint8Array, dim = 0.3): ImageData {
+  const out = cloneImageData(src)
+  const n = src.width * src.height
+  for (let i = 0; i < n; i++) {
+    if (mask[i]) continue
+    out.data[i * 4] *= dim
+    out.data[i * 4 + 1] *= dim
+    out.data[i * 4 + 2] *= dim
+  }
+  return out
+}
