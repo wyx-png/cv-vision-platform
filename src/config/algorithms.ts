@@ -372,7 +372,35 @@ export const sections: SectionMeta[] = [
     name: '提升与前沿',
     nameEn: 'Advanced',
     intro: '较新研究内容与经典算法改进，汇报第三部分"自我提升"。',
-    algorithms: [],
+    algorithms: [
+      {
+        id: 'gaussian-splatting',
+        name: '3D 高斯泼溅',
+        nameEn: '3D Gaussian Splatting',
+        summary: '照片采集 → 掩膜 → COLMAP 稀疏重建 → 3DGS 训练与实时渲染全流程演示',
+        description:
+          '3DGS（SIGGRAPH 2023 最佳论文）是三维重建与神经渲染的前沿范式：用环绕拍摄的照片经 COLMAP 稀疏重建得到 3D 点云，以点初始化数百万个 3D 高斯，通过可微泼溅光栅化 + α 混合渲染图像，用 L1 + D-SSIM 损失反向优化高斯参数，最终实现任意新视角的实时照片级渲染。本页使用真实重建数据，把完整链路可视化：133 张环绕实拍照片墙 → 前景掩膜对比 → SIFT 匹配 + RANSAC → COLMAP 稀疏点云可旋转查看（真实 points3D.bin，34,371 点）→ 训练输出的动态模型渲染视频。',
+        tags: ['前沿', '三维重建', '深度学习', '综合实例'],
+        points: [
+          '管线五步：照片采集 → 前景掩膜 → SfM 稀疏重建（COLMAP）→ 3DGS 初始化与优化 → 实时渲染',
+          '稀疏重建：SIFT 匹配 + RANSAC 求相机位姿，多视图三角化 3D 点（本数据 34,371 点，平均 track 4.7）',
+          '高斯泼溅：每个高斯带 3D 协方差 Σ，投影到屏幕 Σ\' = JWΣWᵀJᵀ，按深度排序逐像素 α 混合',
+          '优化：L1 + λ·D-SSIM 损失反传 μ/Σ/c/α，自适应密度控制（分裂/克隆/剪枝）',
+          '优势：显式场景表示 + 可微光栅化，训练快（分钟级）、渲染实时（60fps），无需 NeRF 的逐点 MLP 查询',
+        ],
+        datasets: [
+          { name: '环绕实拍照片集（133 张）', note: '以展品为中心 360° 拍摄，黑背景棚拍，页面展示其中 8 张' },
+          { name: '前景掩膜图（3 组对照）', note: '背景置黑处理，页面提供滑动对比/并排/差异热力图三种视图' },
+          { name: 'COLMAP sparse 输出', note: '真实 points3D.bin（3MB，34,371 点），浏览器内解析并软件渲染' },
+          { name: '3DGS 训练渲染视频', note: '训练收敛后模型的实时渲染输出（2.4 倍速，60fps）' },
+        ],
+        highlights: ['环绕采集照片墙', '掩膜滑动对比', 'RANSAC 剔除动画', '点云拖拽旋转查看', '动态模型视频'],
+        status: 'ready',
+        component: () => img('GaussianSplatting'),
+        tasks: [],
+        methods: ['feature'],
+      },
+    ],
   },
 ]
 
