@@ -530,6 +530,15 @@ function drawPatchGrid(cv: HTMLCanvasElement, patches: Uint8ClampedArray[], cols
   })
 }
 
+/** toGrayscale 返回 RGBA ImageData（R=G=B=灰度），算法库需要真正的单通道数组，这里做提取 */
+function grayToChannel(im: ImageData): Uint8ClampedArray {
+  const n = im.width * im.height
+  const out = new Uint8ClampedArray(n)
+  const d = im.data
+  for (let i = 0; i < n; i++) out[i] = d[i * 4]
+  return out
+}
+
 /** 在指定区域内随机抠 24×24 块（rnd 为可复现随机数） */
 function buildNegativePatches(
   gray: Uint8ClampedArray,
@@ -568,13 +577,14 @@ async function startVjTraining() {
     await new Promise((r) => setTimeout(r, 30))
     const gridImg = await loadImage(BASE + 'lfw_grid.png')
     const gridGray = toGrayscale(imageToImageData(gridImg))
+    const gridCh = grayToChannel(gridGray)
     const gw = gridGray.width
     const xs = [0, 146, 292, 438, 584]
     const ys = [0, 145, 165, 334, 354, 503, 543, 692]
     const basePatches: Uint8ClampedArray[] = []
     for (let r = 0; r < 4; r++) {
       for (let c = 0; c < 5; c++) {
-        basePatches.push(cropGray(gridGray.data, gw, gridGray.height, xs[c], ys[2 * r], 146, 24))
+        basePatches.push(cropGray(gridCh, gw, gridGray.height, xs[c], ys[2 * r], 146, 24))
       }
     }
     for (const p of basePatches) {
@@ -591,7 +601,7 @@ async function startVjTraining() {
     for (const f of negFiles) {
       const img = await loadImage(BASE + f)
       const gray = toGrayscale(imageToImageData(img))
-      buildNegativePatches(gray.data, gray.width, gray.height, 160, vjNegPatches, rnd)
+      buildNegativePatches(grayToChannel(gray), gray.width, gray.height, 160, vjNegPatches, rnd)
     }
     // 网格图自身的标签条（姓名文字/缝隙），是样例图检测时最容易误检的区域
     const strips: [number, number][] = [
@@ -601,7 +611,7 @@ async function startVjTraining() {
       [692, 715],
     ]
     for (const [sy, ey] of strips) {
-      buildNegativePatches(gridGray.data, gw, gridGray.height, 40, vjNegPatches, rnd, 0, sy, gw, ey - sy)
+      buildNegativePatches(gridCh, gw, gridGray.height, 40, vjNegPatches, rnd, 0, sy, gw, ey - sy)
     }
     // 3) 训练
     vjStatusText.value = '3/3 AdaBoost 训练中（特征池 400 个 Haar 特征，30 轮）…'
@@ -644,9 +654,9 @@ async function runVjTest() {
   try {
     const img = await loadImage(BASE + 'lfw_grid.png')
     const gray = toGrayscale(imageToImageData(img))
-    // 逐窗口 z-score 归一化在检测内部完成（与训练补丁一致），直接传原始灰度
+    // 逐窗口 z-score 归一化在检测内部完成（与训练补丁一致），直接传单通道灰度
     const t0 = performance.now()
-    const { boxes, stats } = await detectFacesMultiScale(gray.data, gray.width, gray.height, stumps, 24, {
+    const { boxes, stats } = await detectFacesMultiScale(grayToChannel(gray), gray.width, gray.height, stumps, 24, {
       scaleFactor: 1.25,
       minScale: 0.14,
       step: 2,
