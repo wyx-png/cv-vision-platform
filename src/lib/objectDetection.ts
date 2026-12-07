@@ -520,13 +520,32 @@ export function nmsBoxes(boxes: DetBox[], iouThr: number): number[] {
 }
 
 /**
- * 重叠框聚类（并查集）：多尺度下同一目标在相邻尺度/位置产生多个重叠框，
- * 每个簇只保留面积最大的一个（小窗口常覆盖人脸局部，应被完整人脸框吸收）
+ * 重叠框聚类（两阶段）：
+ * 1) 剔除被其他框完全包含的框——多尺度滑窗会在人脸局部（眼鼻区）产生高分小窗，应被完整人脸框吸收；
+ * 2) 剩余框按 IoU 聚类（并查集），每个簇保留得分最高的一个。
+ * IoU 阈值建议 0.3：既能合并同目标的相邻尺度框（IoU≈0.5+），又不会把相邻目标桥接成一个大簇
  */
 export function clusterBoxes(boxes: DetBox[], iouThr = 0.15): DetBox[] {
   const n = boxes.length
   if (n === 0) return []
-  const parent = Array.from({ length: n }, (_, i) => i)
+  // 阶段 1：嵌套框剔除（O(n²)，检测框数量通常数百级）
+  const contained = new Array<boolean>(n).fill(false)
+  for (let i = 0; i < n; i++) {
+    const a = boxes[i]
+    for (let j = 0; j < n; j++) {
+      if (i === j || contained[j]) continue
+      const b = boxes[j]
+      if (b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w && b.y + b.h <= a.y + a.h) {
+        contained[j] = true
+      }
+    }
+  }
+  const alive: DetBox[] = []
+  for (let i = 0; i < n; i++) if (!contained[i]) alive.push(boxes[i])
+  // 阶段 2：IoU 聚类，簇内保留最高分
+  const m = alive.length
+  if (m === 0) return []
+  const parent = Array.from({ length: m }, (_, i) => i)
   const find = (i: number): number => {
     let r = i
     while (parent[r] !== r) r = parent[r]
@@ -537,13 +556,9 @@ export function clusterBoxes(boxes: DetBox[], iouThr = 0.15): DetBox[] {
     }
     return r
   }
-  const contains = (a: DetBox, b: DetBox) =>
-    b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w && b.y + b.h <= a.y + a.h
-  for (let i = 0; i < n; i++) {
-    for (let j = i + 1; j < n; j++) {
-      const overlapped = detBoxIoU(boxes[i], boxes[j]) > iouThr
-      const nested = contains(boxes[i], boxes[j]) || contains(boxes[j], boxes[i])
-      if (overlapped || nested) {
+  for (let i = 0; i < m; i++) {
+    for (let j = i + 1; j < m; j++) {
+      if (detBoxIoU(alive[i], alive[j]) > iouThr) {
         const ri = find(i)
         const rj = find(j)
         if (ri !== rj) parent[ri] = rj
@@ -551,10 +566,10 @@ export function clusterBoxes(boxes: DetBox[], iouThr = 0.15): DetBox[] {
     }
   }
   const best = new Map<number, DetBox>()
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i < m; i++) {
     const r = find(i)
     const cur = best.get(r)
-    if (!cur || boxes[i].w * boxes[i].h > cur.w * cur.h) best.set(r, boxes[i])
+    if (!cur || alive[i].score > cur.score) best.set(r, alive[i])
   }
   return [...best.values()]
 }
@@ -571,6 +586,8 @@ export interface MultiScaleOptions {
   scaleFactor?: number
   /** 最小尺度，默认 0.12 */
   minScale?: number
+  /** 最大尺度（金字塔起点），默认 1；检测窗口边长 = 24/scale，限制范围可避免小尺度纹理误检 */
+  maxScale?: number
   /** 滑窗步长，默认 2 */
   step?: number
   /** 阈值 = thrRatio × Σalpha，默认 0.3 */
@@ -599,7 +616,7 @@ export async function detectFacesMultiScale(
   const thr = (opts.thrRatio ?? 0.3) * totalAlpha
   const boxes: DetBox[] = []
   const stats: ScaleStat[] = []
-  for (let scale = 1; scale >= minScale; scale /= scaleFactor) {
+  for (let scale = Math.min(1, opts.maxScale ?? 1); scale >= minScale; scale /= scaleFactor) {
     const nw = Math.round(w * scale)
     const nh = Math.round(h * scale)
     if (nw < win || nh < win) break
@@ -617,8 +634,8 @@ export async function detectFacesMultiScale(
     if (opts.onScale) await opts.onScale(scale, scan.wins)
     await new Promise((r) => setTimeout(r, 0))
   }
-  // 重叠框聚类（多尺度的同一目标只留最大框）→ NMS 兜底 → 最小尺寸过滤
-  const merged = clusterBoxes(boxes, 0.15)
+  // 重叠框聚类（嵌套剔除 + IoU 聚类留最高分）→ NMS 兜底 → 最小尺寸过滤
+  const merged = clusterBoxes(boxes, 0.3)
   const keep = nmsBoxes(merged, 0.3)
   const minBox = opts.minBoxPx ?? 0
   const out = keep.map((i) => merged[i]).filter((b) => b.w >= minBox && b.h >= minBox)

@@ -647,10 +647,10 @@ async function runVjTest() {
     const t0 = performance.now()
     const { boxes, stats } = await detectFacesMultiScale(gray.data, gray.width, gray.height, stumps, 24, {
       scaleFactor: 1.25,
-      minScale: 0.12,
+      minScale: 0.14,
       step: 2,
       thrRatio: vjThr.value,
-      minBoxPx: 55,
+      minBoxPx: 65,
     })
     const ms = Math.round(performance.now() - t0)
     const total = stats.reduce((a, s) => a + s.total, 0)
@@ -737,7 +737,7 @@ function vjCamLoop() {
     minScale: 0.15,
     step: 2,
     thrRatio: vjThr.value,
-    minBoxPx: 55,
+    minBoxPx: 65,
   }).then((res) => {
     ctx.drawImage(camVideo, 0, 0, W, H)
     ctx.strokeStyle = '#16a34a'
@@ -1218,6 +1218,9 @@ for (const box of order) {
               </button>
               <div class="w-44">
                 <ParamSlider v-model="vjThr" label="阈值比例 thrRatio" :min="0.1" :max="0.5" :step="0.05" />
+                <p class="text-center text-xs text-stone-500">
+                  阈值 = thrRatio × Σα：调高越严格（框越少、漏检越多），调低越宽松（框越多、误检越多）
+                </p>
               </div>
               <span v-if="vjTestInfo" class="text-xs text-stone-500">
                 检出 {{ vjTestInfo.found }} 个框 · 滑窗 {{ vjTestInfo.total.toLocaleString() }} 个 ·
