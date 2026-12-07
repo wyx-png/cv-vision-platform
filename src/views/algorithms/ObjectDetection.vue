@@ -380,6 +380,7 @@ function drawHaarTypes() {
 // ---- 训练状态 ----
 const vjPhase = ref<'idle' | 'prep' | 'train' | 'done'>('idle')
 const vjStatusText = ref('')
+const vjLastError = ref('')
 const vjRounds = ref<RoundInfo[]>([])
 const vjTrainMs = ref(0)
 const vjStatText = ref('')
@@ -514,8 +515,17 @@ function drawPatchGrid(cv: HTMLCanvasElement, patches: Uint8ClampedArray[], cols
   tmp.width = 24
   tmp.height = 24
   const tctx = tmp.getContext('2d')!
+  // 补丁是 24×24 单通道灰度（长度 576），ImageData 需要 RGBA（长度 2304），需先扩展
+  const rgba = new Uint8ClampedArray(24 * 24 * 4)
   patches.forEach((p, i) => {
-    tctx.putImageData(new ImageData(p.slice(), 24, 24), 0, 0)
+    for (let j = 0; j < 24 * 24; j++) {
+      const v = p[j]
+      rgba[j * 4] = v
+      rgba[j * 4 + 1] = v
+      rgba[j * 4 + 2] = v
+      rgba[j * 4 + 3] = 255
+    }
+    tctx.putImageData(new ImageData(rgba, 24, 24), 0, 0)
     ctx.drawImage(tmp, (i % cols) * cell, Math.floor(i / cols) * cell, cell, cell)
   })
 }
@@ -549,6 +559,7 @@ async function startVjTraining() {
   vjPosPatches = []
   vjNegPatches = []
   vjStumps = null
+  vjLastError.value = ''
   drawVjCurve()
   const t0 = performance.now()
   try {
@@ -616,7 +627,7 @@ async function startVjTraining() {
     drawVjMontages()
   } catch (e) {
     vjPhase.value = 'idle'
-    vjStatusText.value = '训练失败：' + String(e)
+    vjLastError.value = '训练失败：' + String(e)
   }
 }
 
@@ -1156,6 +1167,7 @@ for (const box of order) {
                 {{ vjPhase === 'prep' || vjPhase === 'train' ? '训练中…' : vjPhase === 'done' ? '重新训练' : '开始训练' }}
               </button>
               <span v-if="vjPhase !== 'idle'" class="text-xs text-stone-500">{{ vjStatusText }}</span>
+              <span v-else-if="vjLastError" class="text-xs text-red-600">{{ vjLastError }}</span>
               <span v-else class="text-xs text-stone-500">
                 正样本 160 张（LFW 网格 20 脸 × 8 增强）+ 负样本 800 张（场景裁剪 + 文字标签条）→ 400 特征 × 30 轮
               </span>
