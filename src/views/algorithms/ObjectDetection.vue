@@ -383,7 +383,7 @@ const vjStatusText = ref('')
 const vjRounds = ref<RoundInfo[]>([])
 const vjTrainMs = ref(0)
 const vjStatText = ref('')
-const vjThr = ref(0.3)
+const vjThr = ref(0.25)
 let vjStumps: Stump[] | null = null
 let vjPool: HaarFeature[] = []
 let vjPosPatches: Uint8ClampedArray[] = []
@@ -611,6 +611,8 @@ async function startVjTraining() {
     vjTrainMs.value = Math.round(performance.now() - t0)
     vjPhase.value = 'done'
     vjStatText.value = `正样本 ${vjPosPatches.length} 张 · 负样本 ${vjNegPatches.length} 张 · 训练耗时 ${vjTrainMs.value} ms · 最终训练准确率 ${(res.finalAcc * 100).toFixed(1)}%`
+    // 等 v-if 的样本区 canvas 挂载后再绘制正/负样本拼图
+    await nextTick()
     drawVjMontages()
   } catch (e) {
     vjPhase.value = 'idle'
@@ -630,13 +632,14 @@ async function runVjTest() {
   try {
     const img = await loadImage(BASE + 'lfw_grid.png')
     const gray = toGrayscale(imageToImageData(img))
-    const g = normalizeGray(gray.data)
+    // 逐窗口 z-score 归一化在检测内部完成（与训练补丁一致），直接传原始灰度
     const t0 = performance.now()
-    const { boxes, stats } = await detectFacesMultiScale(g, gray.width, gray.height, stumps, 24, {
+    const { boxes, stats } = await detectFacesMultiScale(gray.data, gray.width, gray.height, stumps, 24, {
       scaleFactor: 1.25,
       minScale: 0.12,
       step: 2,
       thrRatio: vjThr.value,
+      minBoxPx: 55,
     })
     const ms = Math.round(performance.now() - t0)
     const total = stats.reduce((a, s) => a + s.total, 0)
@@ -667,7 +670,7 @@ function drawVjTestResult(gray: ImageData, boxes: DetBox[]) {
   for (const b of boxes) {
     ctx.strokeRect(b.x * scale, b.y * scale, b.w * scale, b.h * scale)
     ctx.fillStyle = '#16a34a'
-    ctx.fillText(b.score.toFixed(1), b.x * scale + 2, b.y * scale + 12)
+    ctx.fillText(b.score.toFixed(2), b.x * scale + 2, b.y * scale + 12)
   }
 }
 
@@ -717,12 +720,13 @@ function vjCamLoop() {
   for (let p = 0; p < W * H; p++) {
     gray[p] = data[p * 4] * 0.299 + data[p * 4 + 1] * 0.587 + data[p * 4 + 2] * 0.114
   }
-  const g = normalizeGray(gray)
+  const g = gray
   void detectFacesMultiScale(g, W, H, vjStumps, 24, {
     scaleFactor: 1.2,
     minScale: 0.15,
     step: 2,
     thrRatio: vjThr.value,
+    minBoxPx: 55,
   }).then((res) => {
     ctx.drawImage(camVideo, 0, 0, W, H)
     ctx.strokeStyle = '#16a34a'
@@ -1201,7 +1205,7 @@ for (const box of order) {
                 {{ vjTestBusy ? '检测中…' : '运行检测' }}
               </button>
               <div class="w-44">
-                <ParamSlider v-model="vjThr" label="阈值比例 thrRatio" :min="0.1" :max="0.6" :step="0.05" />
+                <ParamSlider v-model="vjThr" label="阈值比例 thrRatio" :min="0.1" :max="0.5" :step="0.05" />
               </div>
               <span v-if="vjTestInfo" class="text-xs text-stone-500">
                 检出 {{ vjTestInfo.found }} 个框 · 滑窗 {{ vjTestInfo.total.toLocaleString() }} 个 ·
@@ -1210,7 +1214,7 @@ for (const box of order) {
             </div>
             <canvas ref="vjTestCv" class="mx-auto rounded ring-1 ring-stone-200" />
             <p class="text-center text-xs text-stone-500">
-              多尺度图像金字塔 + 滑窗扫描；绝大多数窗口在前几个弱分类器处就被「提前拒绝」（级联思想），无需完整打分
+              多尺度图像金字塔 + 滑窗扫描；每个窗口先按局部均值/标准差做光照归一化（与训练补丁同分布），绝大多数非人脸窗口在前几个弱分类器处就被「提前拒绝」（级联思想）
             </p>
           </div>
 

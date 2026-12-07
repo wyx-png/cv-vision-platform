@@ -10,7 +10,7 @@
 // ==================== 积分图 ====================
 
 /** 计算积分图：(w+1)×(h+1)，第 0 行第 0 列为 0 */
-export function integralImage(gray: Uint8ClampedArray, w: number, h: number): Float64Array {
+export function integralImage(gray: Uint8ClampedArray | Float64Array, w: number, h: number): Float64Array {
   const iw = w + 1
   const int = new Float64Array(iw * (h + 1))
   for (let y = 0; y < h; y++) {
@@ -101,6 +101,25 @@ export function haarValueAt(
 
 export function haarValue(int: Float64Array, iw: number, f: HaarFeature): number {
   return haarValueAt(int, iw, f, 0, 0)
+}
+
+/**
+ * 特征的白面积 − 黑面积（像素数）：逐窗口 z-score 归一化时，
+ * 归一化特征值 = (48/σ)·(原始特征值 − A·μ) + 128·A，其中 μ/σ 为窗口局部均值/标准差
+ */
+export function featureAreaDelta(f: HaarFeature): number {
+  switch (f.type) {
+    case 2: {
+      const tw = Math.floor(f.w / 3)
+      return (f.w - 2 * tw) * f.h
+    }
+    case 3: {
+      const th = Math.floor(f.h / 3)
+      return f.w * (f.h - 2 * th)
+    }
+    default:
+      return 0
+  }
 }
 
 /** 可复现的随机数生成器（mulberry32） */
@@ -401,9 +420,12 @@ export interface WindowScan {
 /**
  * 滑窗检测：逐窗口累加 stump 的 alpha·h，
  * 若「当前和 + 剩余 stump 最大可能贡献」仍低于阈值 → 提前拒绝（级联思想）
+ * int/intSq 分别为原图与平方图的积分图；每个窗口按局部 μ/σ 做 z-score 归一化
+ * （与训练补丁的归一化一致），消除整图全局亮度/对比度差异的影响
  */
 export function detectWindows(
   int: Float64Array,
+  intSq: Float64Array,
   iw: number,
   imgW: number,
   imgH: number,
@@ -416,16 +438,25 @@ export function detectWindows(
   const m = stumps.length
   const rest = new Float64Array(m + 1) // rest[i] = 第 i 个及之后 alpha 之和
   for (let i = m - 1; i >= 0; i--) rest[i] = rest[i + 1] + stumps[i].alpha
+  const areaD = new Float64Array(m) // 各特征白面积 − 黑面积
+  for (let i = 0; i < m; i++) areaD[i] = featureAreaDelta(stumps[i].feature)
+  const N = win * win
   let total = 0
   let rejected = 0
   for (let y = 0; y + win <= imgH; y += step) {
     for (let x = 0; x + win <= imgW; x += step) {
       total++
+      // 窗口局部归一化：z-score → 128±48（与训练补丁同分布）
+      const mu = rectSum(int, iw, x, y, win, win) / N
+      const sq = rectSum(intSq, iw, x, y, win, win) / N
+      const sigma = Math.max(Math.sqrt(Math.max(sq - mu * mu, 0)), 1)
+      const k = 48 / sigma
       let sum = 0
       let early = false
       for (let i = 0; i < m; i++) {
         const s = stumps[i]
-        const v = haarValueAt(int, iw, s.feature, x, y)
+        const raw = haarValueAt(int, iw, s.feature, x, y)
+        const v = k * (raw - areaD[i] * mu) + 128 * areaD[i]
         sum += s.alpha * (s.polarity * (v > s.threshold ? 1 : -1))
         if (sum + rest[i + 1] < thr) {
           early = true
@@ -433,7 +464,7 @@ export function detectWindows(
         }
       }
       if (early) rejected++
-      else if (sum >= thr) wins.push({ x, y, w: win, h: win, score: sum })
+      else if (sum >= thr) wins.push({ x, y, w: win, h: win, score: sum / Math.max(rest[0], 1e-9) })
     }
   }
   return { wins, total, rejected }
@@ -490,7 +521,7 @@ export function nmsBoxes(boxes: DetBox[], iouThr: number): number[] {
 
 /**
  * 重叠框聚类（并查集）：多尺度下同一目标在相邻尺度/位置产生多个重叠框，
- * 每个簇只保留得分最高的一个，避免同一人脸被画好几层框
+ * 每个簇只保留面积最大的一个（小窗口常覆盖人脸局部，应被完整人脸框吸收）
  */
 export function clusterBoxes(boxes: DetBox[], iouThr = 0.15): DetBox[] {
   const n = boxes.length
@@ -506,9 +537,13 @@ export function clusterBoxes(boxes: DetBox[], iouThr = 0.15): DetBox[] {
     }
     return r
   }
+  const contains = (a: DetBox, b: DetBox) =>
+    b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w && b.y + b.h <= a.y + a.h
   for (let i = 0; i < n; i++) {
     for (let j = i + 1; j < n; j++) {
-      if (detBoxIoU(boxes[i], boxes[j]) > iouThr) {
+      const overlapped = detBoxIoU(boxes[i], boxes[j]) > iouThr
+      const nested = contains(boxes[i], boxes[j]) || contains(boxes[j], boxes[i])
+      if (overlapped || nested) {
         const ri = find(i)
         const rj = find(j)
         if (ri !== rj) parent[ri] = rj
@@ -519,7 +554,7 @@ export function clusterBoxes(boxes: DetBox[], iouThr = 0.15): DetBox[] {
   for (let i = 0; i < n; i++) {
     const r = find(i)
     const cur = best.get(r)
-    if (!cur || boxes[i].score > cur.score) best.set(r, boxes[i])
+    if (!cur || boxes[i].w * boxes[i].h > cur.w * cur.h) best.set(r, boxes[i])
   }
   return [...best.values()]
 }
@@ -540,6 +575,8 @@ export interface MultiScaleOptions {
   step?: number
   /** 阈值 = thrRatio × Σalpha，默认 0.3 */
   thrRatio?: number
+  /** 输出框最小边长（原图像素），过滤标签条/纹理等小尺寸误检，默认 0 不过滤 */
+  minBoxPx?: number
   onScale?: (scale: number, wins: DetBox[]) => Promise<void> | void
 }
 
@@ -568,7 +605,11 @@ export async function detectFacesMultiScale(
     if (nw < win || nh < win) break
     const small = nw === w && nh === h ? gray : resizeGrayNearest(gray, w, h, nw, nh)
     const int = integralImage(small, nw, nh)
-    const scan = detectWindows(int, nw + 1, nw, nh, stumps, win, step, thr)
+    // 平方积分图：用于逐窗口 z-score 归一化的 σ 计算（O(1) 查表）
+    const sq = new Float64Array(small.length)
+    for (let i = 0; i < small.length; i++) sq[i] = small[i] * small[i]
+    const intSq = integralImage(sq, nw, nh)
+    const scan = detectWindows(int, intSq, nw + 1, nw, nh, stumps, win, step, thr)
     for (const d of scan.wins) {
       boxes.push({ x: d.x / scale, y: d.y / scale, w: win / scale, h: win / scale, score: d.score })
     }
@@ -576,8 +617,10 @@ export async function detectFacesMultiScale(
     if (opts.onScale) await opts.onScale(scale, scan.wins)
     await new Promise((r) => setTimeout(r, 0))
   }
-  // 重叠框聚类（多尺度的同一目标只留最高分框）→ NMS 兜底
+  // 重叠框聚类（多尺度的同一目标只留最大框）→ NMS 兜底 → 最小尺寸过滤
   const merged = clusterBoxes(boxes, 0.15)
   const keep = nmsBoxes(merged, 0.3)
-  return { boxes: keep.map((i) => merged[i]), stats }
+  const minBox = opts.minBoxPx ?? 0
+  const out = keep.map((i) => merged[i]).filter((b) => b.w >= minBox && b.h >= minBox)
+  return { boxes: out, stats }
 }
