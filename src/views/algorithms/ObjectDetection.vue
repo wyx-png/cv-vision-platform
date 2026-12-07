@@ -583,13 +583,14 @@ async function startVjTraining() {
       }
     }
     // 2) 负样本：4 张场景图随机裁剪 640 张 + 网格图标签条 160 张（抑制文字误检）
+    // 专用 PNG 副本（预缩放/预解码）：保证各浏览器环境训练数据完全一致
     vjStatusText.value = '2/3 准备负样本（场景随机裁剪 + 网格图文字标签条）…'
     await new Promise((r) => setTimeout(r, 30))
-    const negFiles = ['scene_airport.png', 'resnet_truck.jpg', 'resnet_dog.jpg', 'resnet_bear.jpg']
+    const negFiles = ['vj_airport.png', 'vj_truck.png', 'vj_dog.png', 'vj_bear.png']
     const rnd = seededRandom(2024)
     for (const f of negFiles) {
       const img = await loadImage(BASE + f)
-      const gray = toGrayscale(imageToImageData(img, 800))
+      const gray = toGrayscale(imageToImageData(img))
       buildNegativePatches(gray.data, gray.width, gray.height, 160, vjNegPatches, rnd)
     }
     // 网格图自身的标签条（姓名文字/缝隙），是样例图检测时最容易误检的区域
