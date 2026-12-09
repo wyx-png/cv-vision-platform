@@ -927,10 +927,12 @@ function yoloCamLoop() {
         ctx.strokeStyle = color
         ctx.lineWidth = 2
         ctx.strokeRect(b.x1 * scale, b.y1 * scale, (b.x2 - b.x1) * scale, (b.y2 - b.y1) * scale)
+        // 标签：类别名 + 置信度百分比（与样例图检测一致）
+        const label = `${b.name} ${(b.score * 100).toFixed(0)}%`
         ctx.fillStyle = color
-        ctx.fillRect(b.x1 * scale, Math.max(0, b.y1 * scale - 14), ctx.measureText(b.name).width + 8, 14)
+        ctx.fillRect(b.x1 * scale, Math.max(0, b.y1 * scale - 14), ctx.measureText(label).width + 8, 14)
         ctx.fillStyle = '#fff'
-        ctx.fillText(b.name, b.x1 * scale + 4, Math.max(11, b.y1 * scale - 3))
+        ctx.fillText(label, b.x1 * scale + 4, Math.max(11, b.y1 * scale - 3))
       }
       yoloCamFrames++
       const now = performance.now()
